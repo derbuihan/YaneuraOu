@@ -204,6 +204,7 @@ private:
 
 	void isready();
     void moves();
+    void checks();
     void getoption(std::istringstream& is);
     void qsearch_psv(std::istringstream& is);
     void unittest(std::istringstream& is);

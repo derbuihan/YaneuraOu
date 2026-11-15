@@ -461,6 +461,10 @@ bool USIEngine::usi_cmdexec(const std::string& cmd) { // diff:ignore
     else if (token == "moves")
         moves();
 
+    // [simple-tsumeshougi] この局面での王手になる合法手をすべて出力
+    else if (token == "checks")
+        checks();
+
     // オプションを取得する
     else if (token == "getoption")
         getoption(is);
@@ -1524,6 +1528,17 @@ void USIEngine::moves() {
     auto& pos = engine.get_position();
     for (auto m : MoveList<LEGAL_ALL>(pos))
         std::cout << m << ' ';
+    std::cout << std::endl;
+}
+
+// [simple-tsumeshougi] "checks"コマンドのhandler
+// 合法手のうち相手玉に王手がかかる手だけを空白区切りで1行に出力する。
+// 自玉が王手されている局面でも正しく動くよう、LEGAL_ALLをgives_check()でフィルタする。
+void USIEngine::checks() {
+    auto& pos = engine.get_position();
+    for (auto m : MoveList<LEGAL_ALL>(pos))
+        if (pos.gives_check(m))
+            std::cout << m << ' ';
     std::cout << std::endl;
 }
 

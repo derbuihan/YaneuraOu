@@ -249,3 +249,6 @@ FakesAssemblies/
 GeneratedArtifacts/
 _Pvt_Extensions/
 ModelManifest.xml
+
+# [simple-tsumeshogi] make 時に nnue_arch_gen.py が生成する SFNN architecture header
+source/eval/nnue/architectures/SFNN_*progress*.h

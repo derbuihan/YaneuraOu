@@ -5,6 +5,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <utility>
 
 namespace YaneuraOu {
 
@@ -33,27 +34,8 @@ namespace SystemIO
 	// 引数で渡されるlinesは空であるを期待しているが、空でない場合は、そこに追加されていく。
 	Tools::Result ReadAllLines(const fs::path& filename, std::vector<std::string>& lines, bool trim)
 	{
-#if 0
-		std::ifstream fs(filename);
-		if (fs.fail())
-			return 1; // 読み込み失敗
 
-		while (!fs.fail() && !fs.eof())
-		{
-			std::string line;
-			Dependency::getline(fs, line);
-			if (trim)
-				line = StringExtension::trim(line);
-			if (line.length())
-				lines.push_back(line);
-		}
-		fs.close();
-
-		return 0;
-#endif
-
-		// →　100MB程度のテキストファイルの読み込みにSurface Pro 6(Core i7モデル)で4秒程度かかる。
-		// ifstreamを使わない形で書き直す。これで4倍ぐらい速くなる。
+		// 旧ifstream版より高速なTextReaderを使う。
 
 		TextReader reader;
 
@@ -62,32 +44,26 @@ namespace SystemIO
 		// 空行をスキップするモードにする。
 		reader.SkipEmptyLine(true);
 
-		// 起動フォルダ相対でのpath
-		const auto path = CommandLine::get_binary_directory() / filename;
-
-		auto result = reader.Open(path);
+		auto result = reader.Open(filename);
 		if (!result.is_ok())
 			return result;
 
 		std::string line;
 		while (reader.ReadLine(line).is_ok())
-			lines.emplace_back(line);
+			lines.emplace_back(std::move(line));
 
 		return Tools::Result::Ok();
 	}
 
 	// ファイルにすべての行を書き出す。
-	Tools::Result WriteAllLines(const fs::path& filename, std::vector<std::string>& lines)
+	Tools::Result WriteAllLines(const fs::path& filename, const std::vector<std::string>& lines)
 	{
 		TextWriter writer;
 
-		// 起動フォルダ相対でのpath
-		const auto path = CommandLine::get_binary_directory() / filename;
-
-		if (writer.Open(path).is_not_ok())
+		if (writer.Open(filename).is_not_ok())
 			return Tools::ResultCode::FileOpenError;
 
-		for(auto& line : lines)
+		for(const auto& line : lines)
 		{
 			if (writer.WriteLine(line).is_not_ok())
 			return Tools::ResultCode::FileWriteError;
@@ -98,7 +74,7 @@ namespace SystemIO
 
     Tools::Result ReadFileToMemory(const fs::path& filename, std::function<void* (size_t)> callback_func)
     {
-        // 起動フォルダ相対でのpath。途中で戻る場合もファイルを閉じる。
+        // 相対パスは実行ファイルのディレクトリを基準にする。途中で戻る場合もファイルを閉じる。
         const auto path = CommandLine::get_binary_directory() / filename;
         std::unique_ptr<FILE, decltype(&std::fclose)> fp(open_file(path, "rb"), &std::fclose);
         if (!fp)
@@ -129,9 +105,9 @@ namespace SystemIO
     }
 
 
-	Tools::Result WriteMemoryToFile(const fs::path& filename, void* ptr, size_t size)
+	Tools::Result WriteMemoryToFile(const fs::path& filename, const void* ptr, size_t size)
 	{
-		// 起動フォルダ相対でのpath
+		// 相対パスは実行ファイルのディレクトリを基準にする。
 		const auto path = CommandLine::get_binary_directory() / filename;
 
 		std::fstream fs(path, std::ios::out | std::ios::binary);
@@ -143,7 +119,7 @@ namespace SystemIO
 		{
 			// 今回書き出すメモリサイズ
 			u64 write_size = (pos + block_size < size) ? block_size : (size - pos);
-			fs.write((char*)ptr + pos, write_size);
+			fs.write(static_cast<const char*>(ptr) + pos, write_size);
 			//cout << ".";
 
 			if (fs.fail())
@@ -183,6 +159,17 @@ namespace SystemIO
 #endif
     }
 
+	// ファイル末尾の位置を取得し、ファイル位置を先頭に戻す。
+	static size_t file_size_and_rewind(FILE* fp)
+	{
+		fseek64(fp, 0, SEEK_END);
+		// 失敗時の扱いは従来のGetSize()と同じ。
+		size_t endPos = ftell64(fp);
+		fseek64(fp, 0, SEEK_SET);
+		size_t beginPos = ftell64(fp);
+		return endPos - beginPos;
+	}
+
 	// --- TextFileReader
 
 	// C++のifstreamが遅すぎるので、高速化されたテキストファイル読み込み器
@@ -220,7 +207,7 @@ namespace SystemIO
 	{
 		Close();
 
-		// 起動フォルダ相対でのpath
+		// 相対パスは実行ファイルのディレクトリを基準にする。
 		const auto path = CommandLine::get_binary_directory() / filename;
 
 		// 高速化のためにbinary open
@@ -253,8 +240,7 @@ namespace SystemIO
 	}
 
 	// ReadLineの下請け。何も考えずに1行読み込む。行のtrim、空行のskipなどなし。
-	// line_bufferに読み込まれた行が代入される。
-	// 先頭のUTF-8のBOM(EF BB BF)は無視する。
+	// line_bufferに読み込まれた行が代入される。BOMはここでは除去せず、ReadLine()で処理する。
 	Tools::Result TextReader::read_line_simple()
 	{
 		// buffer[cursor]から読み込んでいく。
@@ -372,7 +358,7 @@ namespace SystemIO
 		// カーソル(解析位置)のリセット
 		cursor = 0;
 
-		// 読み込まれたサイズが0なら、終端に達したと判定する。
+		// 読み込みが0バイトなら、終端または読み込みエラーとして扱う。
 		is_eof = read_size == 0;
 	}
 
@@ -381,15 +367,7 @@ namespace SystemIO
 	size_t TextReader::GetSize()
 	{
 		ASSERT_LV3(fp != nullptr);
-
-		fseek64(fp, 0, SEEK_END);
-		// ftell()は失敗した時に-1を返すらしいのだが…。ここでは失敗を想定していない。
-		size_t endPos = ftell64(fp);
-		fseek64(fp, 0, SEEK_SET);
-		size_t beginPos = ftell64(fp);
-		size_t file_size = endPos - beginPos;
-
-		return file_size;
+		return file_size_and_rewind(fp);
 	}
 
 	// === TextWriter ===
@@ -398,18 +376,12 @@ namespace SystemIO
 	{
 		Close();
 
-		// 起動フォルダ相対でのpath
+		// 相対パスは実行ファイルのディレクトリを基準にする。
 		const auto path = CommandLine::get_binary_directory() / filename;
 
 		fp = open_file(path, "wb");
 		return fp == nullptr ? Tools::ResultCode::FileOpenError
                              : Tools::ResultCode::Ok;
-	}
-
-	// 文字列を書き出す(改行コードは書き出さない)
-	Tools::Result TextWriter::Write(const std::string& str)
-	{
-		return Write(str.c_str(), str.size());
 	}
 
 	// 1行を書き出す(改行コードも書き出す) 改行コードは"\r\n"とする。
@@ -432,7 +404,7 @@ namespace SystemIO
 
 		// 書き込みカーソルの終端がどこに来るのか。
 		size_t write_cursor_end = write_cursor + size;
-		char* ptr2 = const_cast<char*>(ptr);
+		const char* ptr2 = ptr;
 
 		size_t write_size;
 		while (write_cursor_end >= buf_size)
@@ -514,7 +486,7 @@ namespace SystemIO
 			return close_result;
 		}
 
-		// 起動フォルダ相対でのpath
+		// 相対パスは実行ファイルのディレクトリを基準にする。
 		const auto path = CommandLine::get_binary_directory() / filename;
 
 		fp = open_file(path, "rb");
@@ -529,14 +501,7 @@ namespace SystemIO
 	size_t BinaryReader::GetSize()
 	{
 		ASSERT_LV3(fp != nullptr);
-
-		fseek64(fp, 0, SEEK_END);
-		size_t endPos = ftell64(fp);
-		fseek64(fp, 0, SEEK_SET);
-		size_t beginPos = ftell64(fp);
-		size_t file_size = endPos - beginPos;
-
-		return file_size;
+		return file_size_and_rewind(fp);
 	}
 
 	// ptrの指すメモリにsize[byte]だけファイルから読み込む
@@ -566,7 +531,7 @@ namespace SystemIO
 	// ファイルのopen
 	Tools::Result BinaryWriter::Open(const fs::path& filename, bool append)
 	{
-		// 起動フォルダ相対でのpath
+		// 相対パスは実行ファイルのディレクトリを基準にする。
 		const auto path = CommandLine::get_binary_directory() / filename;
 
 		fp = open_file(path, append ? "ab" : "wb");
@@ -577,9 +542,9 @@ namespace SystemIO
 	}
 
 	// ptrの指すメモリからsize[byte]だけファイルに書き込む
-	Tools::Result BinaryWriter::Write(void* ptr, size_t size)
+	Tools::Result BinaryWriter::Write(const void* ptr, size_t size)
 	{
-		if (std::fwrite((u8*)ptr, 1, size, fp) != size)
+		if (std::fwrite(ptr, 1, size, fp) != size)
 			return Tools::Result(Tools::ResultCode::FileWriteError);
 
 		return Tools::Result::Ok();

@@ -1,10 +1,11 @@
 ﻿#ifndef ENGINE_H_INCLUDED
 #define ENGINE_H_INCLUDED
 
-#include <cstddef>
-#include <cstdint>
-#include <filesystem>
+#include <atomic>
 #include <functional>
+#include <filesystem>
+#include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -13,26 +14,38 @@
 #include <vector>
 
 #include "misc.h"
-#include "evaluate.h"
-//#include "nnue/network.h"
+#if STOCKFISH
+#include "history.h"
+#include "nnue/network.h"
+#include "nnue/nnue_misc.h"
+#endif
 #include "numa.h"
 #include "position.h"
 #include "search.h"
-//#include "syzygy/tbprobe.h"  // for Stockfish::Depth
+#if STOCKFISH
+#include "syzygy/tbprobe.h"  // for Stockfish::Depth
+#endif
+#if STOCKFISH
 #include "thread.h"
+#endif
+#if STOCKFISH
 #include "tt.h"
+#endif
 #include "types.h"
 #include "usioption.h"
 
+
 namespace YaneuraOu {
+
+namespace Generic { class ThreadPool; }
 
 // --------------------
 //       定数
 // --------------------
 
-// 最大スレッド数
-static int    MaxThreads = std::max(1024, 4 * int(get_hardware_concurrency()));
-
+#if STOCKFISH
+constexpr int MaxHashMB = Is64Bit ? 33554432 : 2048;
+#else
 // 最大USI_Hash
 #if !defined(__EMSCRIPTEN__)
 // Hash上限。32bitモードなら2GB、64bitモードなら32TB
@@ -43,10 +56,10 @@ constexpr int MaxHashMB = Is64Bit ? 33554432 : 2048;
 // stockfish.wasmの数値を基本的に使用している
 constexpr int MaxHashMB = 2048;
 #endif
+#endif
 
-// 前方宣言
-namespace Book { struct BookMoveSelector; }
-
+// 最大スレッド数。実体とCPU数の取得はengine.cppの1箇所にまとめる。
+extern int    MaxThreads;
 
 // 思考エンジンのinterface
 class IEngine
@@ -60,19 +73,20 @@ public:
 
 		add_options()
 			エンジンに追加オプションを設定したいときは、この関数をoverrideする。
-			📝 GetOptions()->add()を用いて、Optionを追加する。
+			📝 get_options().add()を用いて、Optionを追加する。
 			💡 Engine::add_options()で"Threads","NumaPolicy"などのエンジンオプションを生やしているので
 			    これらが必要なのであれば、add_options()をoverrideしてEngine::add_options()を呼び出すこと。
 
 		resize_threads()
-			options["Threads"]やoptions["NumaPolicy"]が変更になった時に呼び出され、
-			スレッドを必要な数だけ再生成するhandler。
-			ここでスレッド生成のためにThreadPool::set()を呼び出しており、その時に
-			Worker派生classのfactoryを渡す必要がある。
-			この部分を変更することによって、生成するWorker派生classを変更することができる。
+			Engineを継承する自作エンジンでは必ずoverrideして実装する。
+			ThreadsやNumaPolicyの設定を反映し、スレッドを必要な数だけ再生成するhandler。
+			呼び出すタイミングはエンジンによる。やねうら王探索では通常isready()まで遅延する。
+			通常探索は専用ThreadPoolでWorkerを生成する。
+			自作エンジンではextra/generic_thread.hの汎用ThreadPoolも利用できる。
 
 		set_tt_size()
-			options["USI_Hash"]などの置換表サイズに対して、それが変更された時に呼び出されるhandler。
+			options["USI_Hash"]などの置換表サイズを反映するためのhandler。
+			呼び出すタイミングはエンジンによる。やねうら王探索ではスレッド再生成時に反映する。
 			置換表的なものを使用するときは、これをoverrideすると便利。
 
 		isready()
@@ -84,7 +98,8 @@ public:
 			毎局、開始時にGUI側から送られてくるので1局ごとに行う探索部の初期化などはここに書く。
 
 		verify_network()
-			評価関数部の初期化が行えているかのチェックを行う。
+			評価関数の確認用インターフェース。基底classでは何もしない。
+			やねうら王探索部の評価関数はisready()で読み込む。
 
 		save_network()
 			評価関数パラメーターを保存する。
@@ -97,13 +112,7 @@ public:
 	using InfoFull   = Search::InfoFull;
 	using InfoIter   = Search::InfoIteration;
 
-#if STOCKFISH
-        // 💡 StockfishではEngineのコンストラクタでは、起動path(main関数で渡されたargv[0])を渡す。
-        //     やねうら王では、起動フォルダはCommandLine::gから取得できるので不要。
-        IEngine(std::optional<std::string> path = std::nullopt);
-#else
-        IEngine() {}
-#endif
+    IEngine() {}
 
 	// Cannot be movable due to components holding backreferences to fields
     // フィールドへの逆参照を持つコンポーネントがあるため、ムーブ可能にはできない
@@ -113,21 +122,19 @@ public:
     IEngine& operator=(const IEngine&) = delete;
     IEngine& operator=(IEngine&&)      = delete;
 
-	// 💡 interfaceなので仮想デストラクタが必要
-	//     また、終了するときにwait_for_search_finished()を呼び出して探索が終了するのを待つ。
-    virtual ~IEngine() { wait_for_search_finished(); }
+	// 💡 interfaceなので仮想デストラクタが必要。
+	// デストラクタ内の仮想呼び出しは派生classへ委譲されないため、
+	// 探索の終了待ちは派生classのメンバーを破棄する前に行う。
+    virtual ~IEngine() = default;
 
 	// "perft"コマンド。perftとは、performance testの略。
 	// 成功時はノード数、局面設定に失敗した場合はPositionSetErrorを返す。
-#if STOCKFISH
-    std::variant<u64, PositionSetError> perft(const std::string& fen, Depth depth, bool isChess960);
-#else
     virtual std::variant<u64, PositionSetError> perft(const std::string& fen, Depth depth) = 0;
-#endif
 
-	// "go"コマンド。ThreadPoolのmain threadに対して探索を開始(start_searching)する。
+	// "go"コマンド。自作エンジンでは必ずoverrideし、探索を開始する。
     // non blocking call to start searching
-    // 探索を開始する。(non blocking呼び出し)
+    // 探索を開始し、その終了を待たずに返る。
+    // 探索の開始方法と前回の探索終了待ちは、各エンジンで実装する。
     virtual void go(Search::LimitsType& limits) = 0;
 
     // "stop"コマンド。ThreadPoolに対してstop信号を送信する。
@@ -136,16 +143,24 @@ public:
     virtual void stop() = 0;
 
 	// blocking call to wait for search to finish
-    // 探索が完了のを待機する。(blocking呼び出し)
-    // 📝 ThreadPoolのmain_threadの完了を待機している。
-	// 💡 「blocking呼び出し」とは、完了するまでreturnしないような関数のこと。
+    // 探索の完了を待機する。IEngineの既定実装は空なので、必要なエンジンで実装する。
+    // Engineの既定実装も空。探索スレッドを持つエンジンではoverrideする。
     virtual void wait_for_search_finished() {};
 
 	// set a new position, moves are in UCI format
-    // 新しい局面を設定する。手はUCI形式で指定される
+    // 新しい局面を設定する。やねうら王では指し手をUSI形式で指定する。
     // 💡 "position"コマンドの下請け。
     //      sfen文字列 + movesのあとに書かれていた(USIの)指し手文字列から、現在の局面を設定する。
+    //      投了・宣言勝ちは指し手列に含められない。null moveは王手中を除き指定できる。
     virtual std::optional<PositionSetError> set_position(const std::string& sfen, const std::vector<std::string>& moves) = 0;
+
+#if !STOCKFISH
+    // USIのstartposを区別する必要があるエンジンはoverrideできる。
+    // 既定では従来どおり平手のSFENとして設定する。
+    virtual std::optional<PositionSetError> set_position_from_startpos(const std::vector<std::string>& moves) {
+        return set_position(StartSFEN, moves);
+    }
+#endif // !STOCKFISH
 
     // modifiers
 
@@ -153,35 +168,31 @@ public:
 	// 値が不正な場合は構成を変更せずfalseを返す。
     virtual bool set_numa_config_from_option(const std::string& o) = 0;
 
-	// options["Threads"]やoptions["NumaPolicy"]が変更になった時に呼び出され、
-    // スレッドを必要な数だけ再生成するhandler。
+	// ThreadsやNumaPolicyの設定を反映し、スレッドを必要な数だけ再生成するhandler。
+    // 呼び出すタイミングはエンジンによる。やねうら王探索では通常isready()まで遅延する。
     //
-    // ここでスレッド生成のためにThreadPool::set()を呼び出しており、その時に
-    // Worker派生classのfactoryを渡す必要がある。この部分を変更することによって、
-    // 生成するWorker派生classを変更することができる。
+    // 通常探索は専用ThreadPoolを使い、自作エンジンは汎用ThreadPoolも利用できる。
     //
-    // 💡 Worker::resize_threads()がその処理なので、Worker::resize_threads()の実装を参考にすること。
-    //     また、USER_ENGINEの実装(user-engine.cpp)も参考にすること。
+    // 💡 USER_ENGINEの実装はengine/user-engine/user-search.cppにある。
     virtual void resize_threads() = 0;
 
-	// options["USI_Hash"]などの置換表サイズに対して、それが変更された時に呼び出されるhandler。
+	// options["USI_Hash"]などの置換表サイズを反映するhandler。
+	// 呼び出すタイミングはエンジンによる。やねうら王探索ではスレッド再生成時に反映する。
     // 置換表的なものを使用するときは、これをoverrideすると便利。
 	virtual void set_tt_size(usize mb) = 0;
 
-	// USIの"ponderhit"に対するhandler。
-	// 💡 "ponderhit"に対して set_ponderhit(false)として呼び出される。
-    // 📓 Engine派生classを"ponderhit"に対応させるには、これをEngine派生class側でoverrideして、
-    //    "ponderhit"に対してmain_manager()->ponder = false;にするなどの処理が必要である。
-    // 🤔 このbool、どう見ても不要なのだが…。
+	// USIの"ponderhit"に対するhandler。引数は変更後のponderフラグ。
+	// 通常のponderhitでは、Stockfishと同様にfalseを渡して通常探索へ切り替える。
+    // 派生classではponderフラグの更新や、必要に応じて時刻の記録を行う。
     virtual void set_ponderhit(bool b) = 0;
 
-	// "ucinewgame"に対してWorkerを初期化する。(tt.clear(), threads.clear()を呼び出す)
-	//	🤔 将棋だと"isready"に対するhandlerで処理したほうがいいと思う。
-	//      "bench"コマンドから内部的に呼び出すので用意しておく。
+	// Stockfishでは"ucinewgame"に対して置換表とスレッドを初期化する。
+	// やねうら王のEngine実装ではisready()を呼び、benchなどから内部的に使用する。
 	virtual void search_clear() = 0;
 
 	// 📌 読み筋の出力など、event handlerのsetter
-    //     例えば、verify_network()を呼び出した時に、NN::network.verify()からcallbackされるfunctionを設定する。
+    //     Stockfishではverify_network()からの通知にも使う。
+    //     やねうら王のEngine::verify_network()は現在空実装。
     // 📝 InfoShort, InfoFull, InfoIterなどの意味については、search.hにある定義に書いてある。
 
     virtual void set_on_update_no_moves(std::function<void(const InfoShort&)>&&) {}
@@ -198,26 +209,32 @@ public:
     virtual std::function<void(std::string_view, std::string_view)> get_on_bestmove() {
         return [](auto, auto) {};
     }
+
+    // 確率的ponderの切り替え中、停止した探索のbestmoveを一時的に抑制する。
+    // IEngine直接実装の互換用既定処理は通知先を入れ替える。
+    // 非同期探索を実装する場合は、探索側と同期できる方法でoverrideする。
+    virtual void set_bestmove_suppressed(bool suppressed) {
+        if (suppressed == bestmoveSuppressedFallback)
+            return;
+        bestmoveSuppressedFallback = suppressed;
+        if (suppressed) {
+            savedBestmoveFallback = get_on_bestmove();
+            set_on_bestmove([](auto, auto) {});
+        } else
+            set_on_bestmove(std::move(savedBestmoveFallback));
+    }
 #endif
 
     // network related
 	// ネットワーク(評価関数)関連
 
-	// ネットワークの読み込みができているか確認する。
-	// 読み込まれていなければload_network()で読み込む。
+	// 評価関数の確認用インターフェース。基底classでは何もしない。
+	// やねうら王探索部では、isready()で評価関数を読み込む。
     virtual void verify_network() const {}
 
-	// TODO あとで考える。
-#if STOCKFISH
-    // 評価関数の読み込み
-    std::unique_ptr<Eval::NNUE::Network> get_default_network();
-    void load_network(const std::filesystem::path& file);
-#endif
     // 評価関数パラメーターを保存する。
     // "export_net"コマンドに対して呼び出される。
-#if STOCKFISH
-    void         save_network(const std::optional<std::filesystem::path>& file);
-#else
+#if !STOCKFISH
     // 評価関数をファイルに保存する。
     virtual void save_network(const std::string& path) = 0;
 #endif
@@ -228,24 +245,32 @@ public:
     // "trace"コマンド。現在の局面に対して評価関数を呼び出して評価値の詳細を出力する。
     virtual void trace_eval() const = 0;
 
-    // 🌈 "e"コマンド。現在の局面に対して評価関数を呼び出して評価値を返す。
+	// 🌈 "e"コマンド。現在の局面の評価値を返す。評価できない場合はVALUE_NONE。
     virtual Value evaluate() const = 0;
+#if defined(EVAL_NNUE) || defined(EVAL_SFNN)
+    // NNUE/SFNNを所有しないエンジンと、ネットワーク読み込み前はnullptrを返す。
+    virtual const Eval::NNUE::Network* get_network() const { return nullptr; }
+#endif // defined(EVAL_NNUE) || defined(EVAL_SFNN)
 
 	// OptionsMap(エンジンオプション)を取得
 
     virtual const OptionsMap& get_options() const = 0;
     virtual OptionsMap&       get_options()       = 0;
 
-	// 置換表サイズの取得。
-	// 🤔 置換表はやねうら王ではEngine基底classでは関与しないが、
-	//	   "bench"コマンドから呼び出されるので用意しておく。
+	// 置換表の先頭1000クラスターを標本に、maxAge以内の使用率を千分率で返す。
+	// 通常探索以外の基底Engine実装は0を返す。
     virtual int get_hashfull(int maxAge = 0) const = 0;
 
 	// (探索中の)現在の局面のsfen文字列を返す。
     virtual std::string sfen() const = 0;
 
-	// 盤面を180°回転させる。デバッグ用
-    virtual void flip() = 0;
+#if !STOCKFISH
+    // 現在局面までの手順をUSI形式で返す。履歴を提供しないエンジンはnullopt。
+    virtual std::optional<std::string> position_history_as_usi() const { return std::nullopt; }
+#endif // !STOCKFISH
+
+	// 将棋では盤面を180°回転し、駒の先後・手駒・手番を入れ替える。デバッグ用。
+    virtual std::optional<PositionSetError> flip() = 0;
 
     // 局面を視覚化した文字列を取得する。(デバッグ用)
     virtual std::string visualize() const = 0;
@@ -264,45 +289,31 @@ public:
     // USI拡張コマンド "qsearch_psv" 用のhook。
     // inputPathの.psv(PsvRecord列)を読み、各局面をqsearch PVのleaf nodeで置換して
     // outputPathへ書き出す。対応していないEngine派生classではfalseを返す。
-    virtual bool qsearch_psv(const std::string& inputPath,
-                             const std::string& outputPath,
-                             usize             workerCount,
+    virtual bool qsearch_psv(const std::string&,
+                             const std::string&,
+                             usize,
                              std::string&       message) {
         message = "qsearch_psv is not supported by this engine.";
         return false;
     }
 #endif
 
-#if STOCKFISH
-   private:
-    const std::string binaryDirectory;
-#endif
-
 	// 🌈 エンジンに追加オプションを設定したいときは、この関数をoverrideする。
-	//     この関数は、USIEngine::set_engine()のタイミングで呼び出される。
-	// 📝 この関数のなかでGetOptions()->add()を用いて、Optionを追加する。
+	//     この関数は、USIEngineの構築時に呼び出される。
+	// 📝 この関数のなかでget_options().add()を用いて、Optionを追加する。
 	// 💡 Engine::add_options()で"Threads", "NumaPolicy"などのエンジンオプションを生やしているので
 	//     これらが必要なのであれば、add_options()をoverrideしてEngine::add_options()を呼び出すこと。
 	virtual void add_options() = 0;
 
 	// 📌 Properties
 
-#if STOCKFISH
-	// 📝 やねうら王では、これらはすべてEngineに持つ。
+	// 通常探索用のプール。使用しないエンジンではnullptr。
+	virtual ThreadPool* get_threads() { return nullptr; }
+	virtual const ThreadPool* get_threads() const { return nullptr; }
 
-    OptionsMap                                         options;
-    ThreadPool                                         threads;
-    TranspositionTable                                 tt;
-    LazyNumaReplicatedSystemWide<Eval::NNUE::Network> network;
-
-    Search::SearchManager::UpdateContext  updateContext;
-    std::function<void(std::string_view)> onVerifyNetwork;
-    std::map<NumaIndex, SharedHistories>  sharedHists;
-#else
-	// スレッドプール(探索用スレッド)の取得
-	virtual ThreadPool& get_threads() = 0;
-	virtual const ThreadPool& get_threads() const = 0;
-#endif
+	// 汎用プールを使わないエンジンではnullptrを返す。
+	virtual Generic::ThreadPool* get_generic_threads() { return nullptr; }
+	virtual const Generic::ThreadPool* get_generic_threads() const { return nullptr; }
 
 	// 局面の取得
 	// 探索開始局面(root)を格納するPositionクラス
@@ -315,6 +326,12 @@ public:
 	// 💡 出力のされ方を丸ごとカスタマイズしたければ、これをoverrideする。
     virtual void usi() = 0;
 
+#if !STOCKFISH
+    // 制御側から呼ぶ。探索終了を待ち、engine_options.txtとEvalDirのeval_options.txtを順に反映する。
+    // USIを介さず直接isready()する場合は、必要に応じて先に呼び出す。
+    void read_option_files();
+#endif // !STOCKFISH
+
 	// "isready"コマンド。時間のかかる初期化処理はここで行うこと。
     /*
 		📓 将棋(USIプロトコル)では、"isready"と"usinewgame"との両方が
@@ -323,17 +340,16 @@ public:
 			そこで、時間がかかる初期化も含め、すべての初期化は"isready"で行い、
 			"usinewgame"は単に無視をするのが簡単である。
 
-			一方、チェス(UCIプロトコル)では、"isready"は初回のみしか送られてこず(?)、
-			"ucinewgame"は対局ごとに毎回送られてくるので、"isready"は何もせずに
-			"ucinewgame"で初期化(search_clear呼び出し)を行っている。
-
-			やねうら王では、"usinewgame"を無視して、search_clear()を実装しない。
+			Stockfishでは"ucinewgame"からsearch_clear()を呼んで探索用の情報を初期化する。
+			やねうら王のEngineではusinewgame()の既定実装は空で、
+			search_clear()はbenchから使う初期化経路として実装し、isready()を呼ぶ。
+			各Engineの初期化内容は派生クラスで定める。
 	*/
 	virtual void isready() = 0;
 
 	// "usinewgame"コマンド。
 	// GUIからはこのコマンドが1局の最初に送られてくることは保証されているので、
-	// 1局ごとに行いたい探索部の初期化は、ここで行うこと。
+	// Engineの既定実装は空。isready()で行う初期化とは別に、必要な処理を派生クラスで定める。
 	virtual void usinewgame() = 0;
 
 	// "user"コマンド。ユーザー(エンジン実装者)の実験用。
@@ -345,27 +361,53 @@ public:
     virtual std::string get_engine_author() const  = 0;
     virtual std::string get_engine_version() const = 0;
     virtual std::string get_eval_name() const      = 0;
+
+#if !STOCKFISH
+   private:
+    bool bestmoveSuppressedFallback = false;
+    std::function<void(std::string_view, std::string_view)> savedBestmoveFallback;
+#endif // !STOCKFISH
 };
 
 // エンジンの基底クラス
 // 📝 これを派生させて、自作のエンジンを作成する。
-//     USIEngine::set_engine()でその派生クラスを渡して使う。
+//     USIEngineのコンストラクタにその派生クラスを渡して使う。
 class Engine: public IEngine {
    public:
+#if STOCKFISH
+    Engine(std::optional<std::filesystem::path> path = std::nullopt);
+#else
     Engine();
+#endif
 
+#if STOCKFISH
+    std::variant<u64, PositionSetError> perft(const std::string& fen, Depth depth, bool isChess960);
+#else
     virtual std::variant<u64, PositionSetError>
-    perft(const std::string& fen, Depth depth /*, bool isChess960 */) override;
+    perft(const std::string& fen, Depth depth) override;
+#endif
 
+#if STOCKFISH
     virtual void go(Search::LimitsType& limits) override;
+#else
+    // 探索の開始方法はエンジンごとに実装する。
+    virtual void go(Search::LimitsType& limits) override = 0;
+#endif
+    // 将棋版の既定実装は何もしない。自作エンジンは探索の停止・待機をoverrideする。
     virtual void stop() override;
-
     virtual void wait_for_search_finished() override;
     virtual std::optional<PositionSetError> set_position(const std::string&              sfen,
                                                          const std::vector<std::string>& moves) override;
 
     virtual bool set_numa_config_from_option(const std::string& o) override;
+#if STOCKFISH
     virtual void resize_threads() override;
+#else
+    // Engineを継承する自作エンジンでは必ずoverrideする。
+    // スレッドの所有方法はエンジンごとに異なるため、使用するプールをここで用意する。
+    // 不要なエンジンでも空の実装を定義する。
+    virtual void resize_threads() override = 0;
+#endif
     virtual void set_tt_size(usize mb) override;
     virtual void set_ponderhit(bool b) override;
     virtual void search_clear() override;
@@ -380,9 +422,19 @@ class Engine: public IEngine {
     virtual void set_on_update_string(std::function<void(std::string_view)>&&) override final;
     virtual std::function<void(std::string_view, std::string_view)>
     get_on_bestmove() override final;
+#if !STOCKFISH
+    void set_bestmove_suppressed(bool suppressed) override final;
+#endif // !STOCKFISH
 
+#if STOCKFISH
+    void                                 verify_network() const;
+    std::unique_ptr<Eval::NNUE::Network> get_default_network();
+    void                                 load_network(const std::filesystem::path& file);
+    void save_network(const std::optional<std::filesystem::path>& file);
+#else
     virtual void verify_network() const override {}
-    virtual void save_network(const std::string& path) override {}
+    virtual void save_network(const std::string&) override {}
+#endif
 
     virtual void              trace_eval() const override;
     virtual Value             evaluate() const override;
@@ -392,7 +444,10 @@ class Engine: public IEngine {
 	virtual int get_hashfull(int maxAge = 0) const override;
 
     virtual std::string sfen() const override;
-    virtual void        flip() override;
+#if !STOCKFISH
+    std::optional<std::string> position_history_as_usi() const override;
+#endif // !STOCKFISH
+    virtual std::optional<PositionSetError> flip() override;
     virtual std::string visualize() const override;
 	virtual std::vector<std::pair<usize, usize>> get_bound_thread_count_by_numa_node() const override;
     virtual std::string get_numa_config_as_string() const override;
@@ -400,27 +455,13 @@ class Engine: public IEngine {
     virtual std::string thread_allocation_information_as_string() const override;
     virtual std::string thread_binding_information_as_string() const override;
 
-#if !STOCKFISH
-    // USI拡張コマンド "qsearch_psv" 用のhook。
-    // 標準Engine基底classは未対応扱いとし、標準探索部(YaneuraOuEngine)でoverrideする。
-    virtual bool qsearch_psv(const std::string& inputPath,
-                             const std::string& outputPath,
-                             usize             workerCount,
-                             std::string&       message) override {
-        message = "qsearch_psv is not supported by this engine.";
-        return false;
-    }
-#endif
-
     virtual void              add_options() override;
-    virtual ThreadPool&       get_threads() override { return threads; }
-    virtual const ThreadPool& get_threads() const override { return threads; }
     virtual Position&         get_position() override { return pos; }
 
     virtual void usi() override;
     virtual void isready() override;
     virtual void usinewgame() override {};
-    virtual void user(std::istringstream& is) override {};
+    virtual void user(std::istringstream&) override {};
 
     virtual std::string get_engine_name() const override { return "YaneuraOu"; }
     virtual std::string get_engine_author() const override { return "yaneurao"; }
@@ -431,23 +472,23 @@ class Engine: public IEngine {
 	// "USI_Ponder", "StochasticPonder", "NumaPolicy","DebugLogFile","DepthLimit", "NodesLimit", "DebugLogFile"
 	void add_base_options();
 
-	// 🌈 エンジンオプション"USI_Ponder"の値
-    bool usi_ponder        = false;
-
-	// 🌈 エンジンオプション"StochasticPonder"の値
-	bool stochastic_ponder = false;
-
-#if STOCKFISH    
    protected:
-#endif   
     // 📌 エンジンを実装するために必要な最低限のコンポーネント
 
     // 設定変更ではリソースを作り直さず、派生エンジンのisready()でまとめて反映する。
     bool deferResourceOptions = false;
     std::optional<NumaConfig> pendingNumaConfig;
 
-    //const std::string binaryDirectory;
+#if !STOCKFISH
+    // 探索の終了を待ってから呼ぶ。保留中のNUMA設定を反映した場合はtrueを返す。
+    bool apply_pending_numa_config();
+#endif // !STOCKFISH
+
+#if STOCKFISH
+    const std::filesystem::path binaryDirectory;
+#else
     // 📝 やねうら王では、CommandLine::gから取得できるので不要。
+#endif
 
     // Numaの管理用(どのNumaを使うかというIDみたいなもの)
     NumaReplicationContext numaContext;
@@ -456,30 +497,39 @@ class Engine: public IEngine {
     // "position"コマンドで設定された局面が格納されている。
     Position pos;
 
-    // ここまでの局面に対するStateInfoのlist
-    StateListPtr states;
 
     // 思考エンジンオプション
     OptionsMap options;
 
+#if STOCKFISH
     // スレッドプール(探索用スレッド)
     ThreadPool threads;
-
-	// 置換表
-	// 💡 ここに持たせないとSharedStateに渡せなくてStockfishとの差分が大きくなってしまう。
-	//     置換表を実際に確保しないなら、使用メモリは無視できると思うのでこうしておく。
+    // 置換表
     TranspositionTable tt;
+#endif
 
-    //LazyNumaReplicated<Eval::NNUE::Network> network;
-    // TODO : あとで検討する
+#if STOCKFISH
+    Eval::NNUE::EvalFile                              networkFile;
+    LazyNumaReplicatedSystemWide<Eval::NNUE::Network> network;
+#endif
 
     // 読み筋を出力するためのlistener
+#if STOCKFISH
+    Search::SearchManager::UpdateContext updateContext;
+#else
     Search::UpdateContext updateContext;
+    Search::UpdateBestmove bestmoveCallback;
+    std::atomic_bool bestmoveSuppressed{false};
+#endif
 
-    // TODO : あとで検討する
+#if STOCKFISH
+    // Stockfishの確認結果の通知先。将棋版はコールバックを保存・呼び出ししない。
     std::function<void(std::string_view)> onVerifyNetwork;
+#endif
 
+#if STOCKFISH
     std::map<NumaIndex, SharedHistories>  sharedHists;
+#endif
 
     // 📌 エンジンで用いるヘルパー関数
 
@@ -506,131 +556,8 @@ class Engine: public IEngine {
 	std::vector<Move> moves_from_game_root;
 };
 
-// IEngine派生classを入れておいて、使うためのwrapper
-// 📝 これを用意せずにIEngine*を直接用いてもいいのだが
-//    そうすると engine-> のように参照型を使う必要があって、
-class EngineWrapper: public IEngine {
-   public:
-    // 🌈 Engine派生classをセットする。
-    void set_engine(IEngine& _engine) { engine = &_engine; }
-
-    // Engineのoverride
-    // 📌 すべてset_engine()で渡されたengineに委譲する。
-
-    virtual std::variant<u64, PositionSetError>
-    perft(const std::string& fen, Depth depth /*, bool isChess960 */) override {
-        return engine->perft(fen, depth);
-    }
-
-    virtual void go(Search::LimitsType& limits) override { engine->go(limits); }
-    virtual void stop() override { engine->stop(); }
-
-    virtual void wait_for_search_finished() override { engine->wait_for_search_finished(); }
-    virtual std::optional<PositionSetError> set_position(const std::string&              sfen,
-                                                         const std::vector<std::string>& moves) override {
-        return engine->set_position(sfen, moves);
-    }
-
-    virtual bool set_numa_config_from_option(const std::string& o) override { return engine->set_numa_config_from_option(o); }
-    virtual void resize_threads() override { engine->resize_threads(); }
-    virtual void set_tt_size(usize mb) override { engine->set_tt_size(mb); }
-    virtual void set_ponderhit(bool b) override { engine->set_ponderhit(b); }
-    virtual void search_clear() override { engine->search_clear(); }
-
-    virtual void set_on_update_no_moves(std::function<void(const InfoShort&)>&& f) override final {
-        engine->set_on_update_no_moves(std::move(f));
-    }
-    virtual void set_on_update_full(std::function<void(const InfoFull&)>&& f) override final {
-        engine->set_on_update_full(std::move(f));
-    }
-    virtual void set_on_iter(std::function<void(const InfoIter&)>&& f) override final {
-        engine->set_on_iter(std::move(f));
-    }
-    virtual void
-    set_on_bestmove(std::function<void(std::string_view, std::string_view)>&& f) override final {
-        engine->set_on_bestmove(std::move(f));
-    }
-    virtual void set_on_start(std::function<void()>&& f) override final {
-        engine->set_on_start(std::move(f));
-    }
-    virtual void set_on_verify_network(std::function<void(std::string_view)>&& f) override {
-        engine->set_on_verify_network(std::move(f));
-    }
-    virtual void set_on_update_string(std::function<void(std::string_view)>&& f) override final {
-        engine->set_on_update_string(std::move(f));
-    }
-    virtual std::function<void(std::string_view, std::string_view)> get_on_bestmove() override {
-        return engine->get_on_bestmove();
-    }
-
-    virtual void verify_network() const override { engine->verify_network(); }
-    virtual void save_network(const std::string& path) override { engine->save_network(path); }
-
-    virtual void trace_eval() const override { engine->trace_eval(); }
-    virtual Value evaluate() const override { return engine->evaluate(); }
-
-    virtual const OptionsMap& get_options() const override { return engine->get_options(); }
-    virtual OptionsMap&       get_options() override { return engine->get_options(); }
-
-    virtual int get_hashfull(int maxAge = 0) const override { return engine->get_hashfull(maxAge); }
-
-    virtual std::string sfen() const override { return engine->sfen(); }
-    virtual void        flip() override { return engine->flip(); }
-    virtual std::string visualize() const override { return engine->visualize(); }
-
-    virtual std::vector<std::pair<usize, usize>>
-    get_bound_thread_count_by_numa_node() const override {
-        return engine->get_bound_thread_count_by_numa_node();
-    }
-    virtual std::string get_numa_config_as_string() const override {
-        return engine->get_numa_config_as_string();
-    }
-    virtual std::string numa_config_information_as_string() const override {
-        return engine->numa_config_information_as_string();
-    }
-    virtual std::string thread_allocation_information_as_string() const override {
-        return engine->thread_allocation_information_as_string();
-    }
-    virtual std::string thread_binding_information_as_string() const override {
-        return engine->thread_binding_information_as_string();
-    }
-
-#if !STOCKFISH
-    virtual bool qsearch_psv(const std::string& inputPath,
-                             const std::string& outputPath,
-                             usize             workerCount,
-                             std::string&       message) override {
-        return engine->qsearch_psv(inputPath, outputPath, workerCount, message);
-    }
-#endif
-
-    virtual void              add_options() override { return engine->add_options(); }
-    virtual ThreadPool&       get_threads() override { return engine->get_threads(); }
-    virtual const ThreadPool& get_threads() const override { return engine->get_threads(); }
-    virtual Position&         get_position() override { return engine->get_position(); }
-
-    virtual void usi() override { engine->usi(); }
-    virtual void isready() override { engine->isready(); }
-    virtual void usinewgame() override { engine->usinewgame(); }
-    virtual void user(std::istringstream& is) override { engine->user(is); }
-
-    virtual std::string get_engine_name() const override { return engine->get_engine_name(); }
-    virtual std::string get_engine_author() const override { return engine->get_engine_author(); }
-    virtual std::string get_engine_version() const override { return engine->get_engine_version(); }
-    virtual std::string get_eval_name() const override { return engine->get_eval_name(); }
-
-   private:
-    IEngine* engine;
-};
-
-
-// 🌈 エンジンを登録するヘルパー
-// 📝 static EngineFuncRegister reg_a(engine_main_a, 0); のようにしてengineのentry pointを登録する。
-//     USER_ENGINEであるuser-engine.cpp を参考にすること。
-//     priorityが一番高いものが実行される。
-struct EngineFuncRegister {
-	EngineFuncRegister(std::function<void()> f, const std::string& engine_name, int priority);
-};
+// ビルド対象のエンジンを生成する。複数エンジンを利用する場合は各実装を直接生成できる。
+std::unique_ptr<IEngine> make_engine();
 
 } // namespace YaneuraOu
 

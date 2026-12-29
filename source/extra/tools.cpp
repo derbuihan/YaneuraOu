@@ -1,5 +1,4 @@
 #include "tools.h"
-#include "parser.h"
 
 #include <algorithm>
 #include <chrono>
@@ -12,7 +11,6 @@
 #include <thread>
 
 #include "../misc.h"
-#include "../thread.h"
 
 namespace YaneuraOu {
 #if !STOCKFISH
@@ -27,27 +25,23 @@ std::string config_info()
 
 	// 評価関数タイプ
 	std::string eval_type =
-#if defined(YANEURAOU_ENGINE_DEEP)
+#if defined(YANEURAOU_DUAL_ENGINE)
+	"SFNN + DEEP";
+#elif defined(YANEURAOU_ENGINE_DEEP)
 	"DEEP";
-#elif defined(YANEURAOU_ENGINE_NNUE)
+#elif defined(YANEURAOU_ENGINE_NNUE) || defined(YANEURAOU_ENGINE_SFNN)
 
-	// NNUE
+	// NNUE / SFNN
 	#if defined(NNUE_ARCHITECTURE_HEADER)
 		NNUE_ARCHITECTURE_HEADER;
+	#elif defined(YANEURAOU_ENGINE_SFNN)
+		"SFNN";
 	#elif defined(EVAL_NNUE_HALFKP256)
 		"halfkp_256x2_32_32";
 	#elif defined(EVAL_NNUE_KP256)
 		"kp_256x2_32_32";
 	#elif defined(EVAL_NNUE_HALFKPE9)
 		"halfkpe9_256x2_32_32";
-	#elif defined(YANEURAOU_ENGINE_NNUE_HALFKP_512X2_16_32)
-		"halfkp_512x2_16_32";
-	#elif defined(YANEURAOU_ENGINE_NNUE_HALFKP_1024X2_8_32)
-		"halfkp_1024x2_8_32";
-	#elif defined(YANEURAOU_ENGINE_NNUE_HALFKP_1024X2_8_64)
-		"halfkp_1024x2_8_64";
-	#elif defined(YANEURAOU_ENGINE_SFNN1536)
-		"sfnn-1536";
 	#elif defined(EVAL_NNUE_HALFKP_VM_256X2_32_32)
 		"halfkpvm_256x2_32_32";
 	#else
@@ -131,59 +125,6 @@ TimePoint ElapsedTimer::elapsed() const { return TimePoint(now() - startTime); }
 
 namespace Tools {
 
-	// memclear
-
-	// 進捗を表示しながら並列化してゼロクリア
-	// ※ Stockfishのtt.cppのTranspositionTable::clear()にあるコードと同等のコード。
-	void memclear(ThreadPool& threads, const char* name_, void* table, size_t size)
-	{
-#if !defined(__EMSCRIPTEN__)
-
-		// Windows10では、このゼロクリアには非常に時間がかかる。
-		// malloc()時点ではメモリを実メモリに割り当てられておらず、
-		// 初回にアクセスするときにその割当てがなされるため。
-		// ゆえに、分割してゼロクリアして、一定時間ごとに進捗を出力する。
-
-		// Options["Threads"]が使用できるスレッド数とは限らない(ふかうら王など)
-		const size_t threadCount = threads.num_threads();
-
-		if (name_ != nullptr)
-			sync_cout << "info string " + std::string(name_) + " : Start clearing with " << threadCount << " threads , size =  " << size / (1024 * 1024) << "[MB]" << sync_endl;
-
-		// マルチスレッドで並列化してクリアする。
-
-		for (size_t i = 0; i < threadCount; ++i)
-		{
-			threads.run_on_thread(i, [table, size, threadCount, i]() {
-				// それぞれのスレッドがhash tableの各パートをゼロ初期化する。
-				// start  : このスレッドによるゼロクリア開始位置
-				// stride : 各スレッドのゼロクリアするサイズ
-				// len    : このスレッドによるゼロクリアするサイズ。
-				//          strideと等しいが、最後のスレッドだけは端数を考慮し、
-				//			size - start のサイズだけクリアする必要がある。
-				const size_t stride = size / threadCount,
-				start = stride * i,
-				len = (i != threadCount - 1) ? stride : size - start;
-
-				std::memset((u8*)table + start, 0, len);
-			});
-		}
-
-		for (size_t i = 0; i < threadCount; ++i)
-			threads.wait_on_thread(i);
-
-		if (name_ != nullptr)
-			sync_cout << "info string " + std::string(name_) + " : Finish clearing." << sync_endl;
-
-#else
-		// yaneuraou.wasm
-		// pthread_joinによってブラウザのメインスレッドがブロックされるため、単一スレッドでメモリをクリアする処理に変更
-
-		std::memset(table, 0, size);
-#endif
-
-	}
-
 	// 途中での終了処理のためのwrapper
 	// コンソールの出力が完了するのを待ちたいので3秒待ってから::exit(EXIT_FAILURE)する。
 	void exit()
@@ -254,6 +195,7 @@ namespace Tools {
 		switch (code)
 		{
 		case ResultCode::Ok                   : return "Ok";
+		case ResultCode::Eof                  : return "Eof";
 		case ResultCode::MemoryAllocationError: return "MemoryAllocationError";
 		case ResultCode::SomeError            : return "SomeError";
 		case ResultCode::FileNotFound         : return "FileNotFound";
@@ -261,7 +203,7 @@ namespace Tools {
 		case ResultCode::FileReadError        : return "FileReadError";
 		case ResultCode::FileWriteError       : return "FileWriteError";
 		case ResultCode::FileCloseError       : return "FileCloseError";
-		case ResultCode::FileMismatch         : return "FileMissMatch";
+		case ResultCode::FileMismatch         : return "FileMismatch";
 		case ResultCode::CreateFolderError    : return "CreateFolderError";
 		case ResultCode::NotImplementedError  : return "NotImplementedError";
 		default                               : return "OtherError";
@@ -274,42 +216,39 @@ namespace Tools {
 //    文字列 拡張
 // --------------------
 
-namespace {
-	// 文字列を大文字化する
-	std::string to_upper(const std::string source)
-	{
-		std::string destination;
-		destination.resize(source.size());
-		std::transform(source.cbegin(), source.cend(), destination.begin(), /*toupper*/[](char c) { return (char)std::toupper(c); });
-		return destination;
-	}
-}
-
 namespace StringExtension
 {
 	// 大文字・小文字を無視して文字列の比較を行う。
 	// string-case insensitive-compareの略？
-	// s1==s2のとき0(false)を返す。
+	// 等しいときfalse、異なるときtrueを返す。大小関係は返さない。
 	bool stricmp(const std::string& s1, const std::string& s2)
 	{
 		// Windowsだと_stricmp() , Linuxだとstrcasecmp()を使うのだが、
 		// 後者がどうも動作が怪しい。自前実装しておいたほうが無難。
 
-		return to_upper(s1) != to_upper(s2);
+		return !std::equal(s1.begin(), s1.end(), s2.begin(), s2.end(),
+		                   [](unsigned char a, unsigned char b) {
+		                       return std::toupper(a) == std::toupper(b);
+		                   });
 	}
 
 	// スペースに相当する文字か
-	bool is_space(char c) { return c == '\r' || c == '\n' || c == ' ' || c == '\t'; }
+	static constexpr bool is_space(char c) { return c == '\r' || c == '\n' || c == ' ' || c == '\t'; }
 
 	// 数字に相当する文字か
-	bool is_number(char c) { return '0' <= c && c <= '9'; }
+	static constexpr bool is_number(char c) { return '0' <= c && c <= '9'; }
 
 	// 行の末尾の"\r","\n",スペース、"\t"を除去した文字列を返す。
 	std::string trim(const std::string& input)
 	{
-		// copyしておく。
 		std::string s = input;
+		trim_inplace(s);
+		return s;
+	}
 
+	// trim()の高速版。引数で受け取った文字列を直接trimする。(この関数は返し値を返さない)
+	void trim_inplace(std::string& s)
+	{
 		// curを現在位置( s[cur]のような )カーソルだとして扱うと、最後、-1になるまで
 		// ループするコードになり、符号型が必要になる。
 		// size_tのまま扱いたいので、curを現在の(注目位置+1)を示すカーソルだという扱いに
@@ -323,18 +262,6 @@ namespace StringExtension
 			cur--;
 
 		s.resize(cur);
-		return s;
-	}
-
-	// trim()の高速版。引数で受け取った文字列を直接trimする。(この関数は返し値を返さない)
-	void trim_inplace(std::string& s)
-	{
-		auto cur = s.length();
-
-		while (cur > 0 && is_space(s[cur-1]))
-			cur--;
-
-		s.resize(cur);
 	}
 
 	// 行の末尾の数字を除去した文字列を返す。
@@ -342,27 +269,16 @@ namespace StringExtension
 	std::string trim_number(const std::string& input)
 	{
 		std::string s = input;
-		auto cur = s.length();
-
-		// 末尾のスペースを詰めたあと数字を詰めてそのあと再度スペースを詰める。
-		// 例 : "abc 123 "→"abc"となって欲しいので。
-
-		while (cur > 0 && is_space(s[cur-1]))
-			cur--;
-
-		while (cur > 0 && is_number(s[cur-1]))
-			cur--;
-
-		while (cur > 0 && is_space(s[cur-1]))
-			cur--;
-
-		s.resize(cur);
+		trim_number_inplace(s);
 		return s;
 	}
 
 	// trim_number()の高速版。引数で受け取った文字列を直接trimする。(この関数は返し値を返さない)
 	void trim_number_inplace(std::string& s)
 	{
+		// 末尾のスペースを詰めたあと数字を詰めてそのあと再度スペースを詰める。
+		// 例 : "abc 123 "→"abc"となって欲しいので。
+
 		auto cur = s.length();
 
 		while (cur > 0 && is_space(s[cur - 1]))
@@ -378,24 +294,26 @@ namespace StringExtension
 	}
 
 	// 文字列をint化する。int化に失敗した場合はdefault_の値を返す。
-	int to_int(const std::string input, int default_)
+	int to_int(const std::string& input, int default_)
 	{
 		// stoi()は例外を出すので例外を使わないようにしてビルドしたいのでNG。
 		// atoi()は、セキュリティ的な脆弱性がある。
 		// 仕方ないのでistringstreamを使う。
 
 		std::istringstream ss(input);
-		int result = default_; // 失敗したときはこの値のままになる
-		ss >> result;
+		int result;
+		if (!(ss >> result))
+			return default_;
 		return result;
 	}
 
 	// 文字列をfloat化する。float化に失敗した場合はdefault_の値を返す。
-	float to_float(const std::string input, float default_)
+	float to_float(const std::string& input, float default_)
 	{
 		std::istringstream ss(input);
-		float result = default_; // 失敗したときはこの値のままになる
-		ss >> result;
+		float result;
+		if (!(ss >> result))
+			return default_;
 		return result;
 	}
 
@@ -403,9 +321,10 @@ namespace StringExtension
 	std::vector<std::string> split(const std::string& input)
 	{
 		auto result = std::vector<std::string>();
-		Parser::LineScanner scanner(input);
-		while (!scanner.eol())
-			result.push_back(scanner.get_text());
+		std::istringstream stream(input);
+		std::string token;
+		while (stream >> token)
+			result.push_back(token);
 
 		return result;
 	}

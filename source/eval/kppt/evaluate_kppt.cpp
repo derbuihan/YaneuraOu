@@ -14,12 +14,14 @@
 
 #if defined (EVAL_KPPT)
 
-#include <fstream>
+#include "../../nnue/nnue_accumulator.h"
+
+#include <cstddef>
+#include <cstring>
 #include <iostream>
-#include <unordered_set>
 
 #include "evaluate_kppt.h"
-#include "../evaluate_io.h"
+#include "../../extra/system_io.h"
 #include "../../evaluate.h"
 #include "../../position.h"
 #include "../../misc.h"
@@ -28,7 +30,6 @@
 #include "../../usi.h"
 #include "../../extra/bitop.h"
 
-using namespace std;
 
 
 // ============================================================
@@ -36,33 +37,20 @@ using namespace std;
 // ============================================================
 
 #if defined(USE_CLASSIC_EVAL)
-using namespace YaneuraOu;
-void add_options_(OptionsMap& options);
-
 namespace {
 YaneuraOu::OptionsMap* options_ptr;
-}
-
-// 📌 旧Optionsとの互換性のためのマクロ 📌
-#define Options (*options_ptr)
-
-namespace YaneuraOu::Eval {
-void add_options(OptionsMap& options, ThreadPool&) {
-    options_ptr = &options;
-    add_options_(options);
-}
-}
-// ============================================================
-
 // 評価関数を読み込み済みであるか
 bool        eval_loaded   = false;
 std::string last_eval_dir = "None";
+}
 
 // 📌 この評価関数で追加したいエンジンオプションはここで追加する。
-void add_options_(OptionsMap& options) {
+namespace YaneuraOu::Eval {
+void add_options(OptionsMap& options) {
+    options_ptr = &options;
 
     const char* default_eval_dir = "eval";
-    Options.add("EvalDir", Option(default_eval_dir, [](const Option& o) {
+    options.add("EvalDir", Option(default_eval_dir, [](const Option& o) {
                     std::string eval_dir = std::string(o);
                     if (last_eval_dir != eval_dir)
                     {
@@ -73,6 +61,7 @@ void add_options_(OptionsMap& options) {
                     return std::nullopt;
                 }));
 
+}
 }
 #endif
 
@@ -121,26 +110,38 @@ namespace Eval {
 	// 評価関数ファイルを読み込む
 	void load_eval_impl()
 	{
-		// EvalIOを利用して評価関数ファイルを読み込む。
-		// ちなみに、inputのところにあるbasic_kppt32()をbasic_kppt16()に変更するとApery(WCSC27)の評価関数ファイルが読み込める。
-		// また、eval_convert()に渡している引数のinputとoutputを入れ替えるとファイルに書き出すことが出来る。EvalIOマジ、っょぃ。
-        auto make_name = [&](std::string filename) {
-            auto eval_dir      = Options["EvalDir"];
-            auto abs_eval_path = CommandLine::get_binary_directory() / path_from_utf8(std::string(eval_dir));
-            return (abs_eval_path / path_from_utf8(filename)).u8string();
+        // 形式変換せず、現在のKK・KKP・KPP配列と同じサイズのファイルだけを読み込む。
+        // 既存の64bitサイズ定数を使い、fe_end変更時も実際の配列サイズに追従する。
+        const auto evalDir = CommandLine::get_binary_directory()
+                           / path_from_utf8(std::string((*options_ptr)["EvalDir"]));
+        auto read = [&](const char* filename, void* destination, u64 expectedSize) {
+            const auto path = evalDir / path_from_utf8(filename);
+            const auto result = SystemIO::ReadFileToMemory(path, [&](std::size_t size) -> void* {
+                if (u64(size) != expectedSize) {
+                    sync_cout << "info string Error! : file size incorrect , file = "
+                              << path.u8string() << " , actual size = " << size
+                              << " , needed_size = " << expectedSize << sync_endl;
+                    return nullptr;
+                }
+                return destination;
+            });
+            if (result.is_not_ok()) {
+                sync_cout << "info string Error! : read file error , file = "
+                          << path.u8string() << sync_endl;
+                return false;
+            }
+            return true;
         };
-		auto input = EvalIO::EvalInfo::build_kppt32(make_name(KK_BIN), make_name(KKP_BIN), make_name(KPP_BIN));
-		auto output = EvalIO::EvalInfo::build_kppt32((void*)kk, (void*)kkp, (void*)kpp);
 
-		// 評価関数の実験のためにfe_endをKPPT32から変更しているかも知れないので現在のfe_endの値をもとに読み込む。
-		input.fe_end = output.fe_end = Eval::fe_end;
-
-		if (!EvalIO::eval_convert(input, output, nullptr))
-			goto Error;
+        if (!read("KK_synthesized.bin", static_cast<void*>(kk), size_of_kk)
+            || !read("KKP_synthesized.bin", static_cast<void*>(kkp), size_of_kkp)
+            || !read("KPP_synthesized.bin", static_cast<void*>(kpp), size_of_kpp))
+            goto Error;
 
 		{
-			// 読み込み後に値を補正するとcheck sumが変化してしまうので、値の補正はlearnコマンド実行時にやるように変更した。
-			// ここではそれ以外の実験用の補正コードを書いておく。
+			// 読み込み後に値を補正するとチェックサムが変化するため、通常は補正しない。
+			// 以前はlearnコマンドで補正していたが、現在のやねうら王には学習部がない。
+			// 以下は実験用の補正コード。
 
 #if 0
 			// Aperyの評価関数バイナリ、kkptは意味があるけどkpptはあまり意味がないので
@@ -186,7 +187,7 @@ namespace Eval {
 			for (BonaPiece p1 = BONA_PIECE_ZERO; p1 < fe_hand_end; ++p1)
 				for (BonaPiece p2 = BONA_PIECE_ZERO; p2 < fe_end; ++p2)
 				{
-					cout << p1 << "," << p2 << " = " << (int)kpp[SQ_88][p1][p2][1] << endl;
+					std::cout << p1 << "," << p2 << " = " << (int)kpp[SQ_88][p1][p2][1] << std::endl;
 				}
 #endif
 		}
@@ -205,9 +206,9 @@ namespace Eval {
 	{
 		u64 sum = 0;
 
-		auto add_sum = [&](u16*ptr, size_t t)
+		auto add_sum = [&](u16*ptr, std::size_t t)
 		{
-			for (size_t i = 0; i < t; ++i)
+			for (std::size_t i = 0; i < t; ++i)
 				sum += ptr[i];
 		};
 
@@ -264,8 +265,8 @@ namespace Eval {
 	const int FV_SCALE = 32;
 
 	// 評価関数。全計算。(駒割りは差分)
-	// 返し値は持たず、計算結果としてpos.state()->sumに値を代入する。
-	void compute_eval_impl(const Position& pos)
+	// 計算結果はWorkerまたは呼び出し側が所有するAccumulatorに保存する。
+	void compute_eval_impl(const Position& pos, Classic::Accumulator& accumulator)
 	{
 		// is_ready()で評価関数を読み込み、
 		// 初期化してからしかcompute_eval()を呼び出すことは出来ない。
@@ -278,25 +279,25 @@ namespace Eval {
 		const auto* ppkppb = kpp[sq_bk];
 		const auto* ppkppw = kpp[Inv(sq_wk)];
 
-		auto& pos_ = *const_cast<Position*>(&pos);
-		auto length = pos_.eval_list()->length();
+		auto pieces = collect_bona_pieces(pos);
+		auto length = BonaPieceList::length();
 		
 #if !defined (USE_EVAL_MAKE_LIST_FUNCTION)
 
-		auto list_fb = pos_.eval_list()->piece_list_fb();
-		auto list_fw = pos_.eval_list()->piece_list_fw();
+		auto list_fb = pieces.pieces[BLACK];
+		auto list_fw = pieces.pieces[WHITE];
 
 #else
 		// -----------------------------------
 		// USE_EVAL_MAKE_LIST_FUNCTIONが定義されているときは
-		// ここでeval_listをコピーして、組み替える。
+		// ここで入力配列をコピーして、組み替える。
 		// -----------------------------------
 
 		// バッファを確保してコピー
-		BonaPiece list_fb[40];
-		BonaPiece list_fw[40];
-		memcpy(list_fb, pos_.eval_list()->piece_list_fb(), sizeof(BonaPiece) * 40);
-		memcpy(list_fw, pos_.eval_list()->piece_list_fw(), sizeof(BonaPiece) * 40);
+		BonaPiece list_fb[PIECE_NUMBER_NB];
+		BonaPiece list_fw[PIECE_NUMBER_NB];
+		std::memcpy(list_fb, pieces.pieces[BLACK], sizeof(BonaPiece) * PIECE_NUMBER_NB);
+		std::memcpy(list_fw, pieces.pieces[WHITE], sizeof(BonaPiece) * PIECE_NUMBER_NB);
 
 		// ユーザーは、この関数でBonaPiece番号の自由な組み換えを行なうものとする。
 		make_list_function(pos, list_fb, list_fw);
@@ -351,27 +352,28 @@ namespace Eval {
 			sum.p[2] += kkp[sq_bk][sq_wk][k0];
 		}
 
-		auto st = pos.state();
-		sum.p[2][0] += st->materialValue * FV_SCALE;
+        const Value materialValue = pos.material_value();
+        sum.p[2][0] += materialValue * FV_SCALE;
 
-		st->sum = sum;
+        accumulator.sum = sum;
+        accumulator.materialValue = materialValue;
 	}
 
 	// 評価関数。差分計算ではなく全計算する。
-	// Position::set()で一度だけ呼び出される。(以降は差分計算)
-	// 手番側から見た評価値を返すので注意。(他の評価関数とは設計がこの点において異なる)
-	// なので、この関数の最適化は頑張らない。
+	// 探索外の評価や、検証用の再計算で呼ぶ。
+	// 駒割りを含め、手番側から見た評価値を返す。
 	Value compute_eval(const Position& pos)
-	{
-		compute_eval_impl(pos);
-		return Value(pos.state()->sum.sum(pos.side_to_move()) / FV_SCALE);
-	}
+    {
+        Classic::Accumulator accumulator;
+        compute_eval_impl(pos, accumulator);
+        return Value(accumulator.sum.sum(pos.side_to_move()) / FV_SCALE);
+    }
 
 	// 後手玉が移動したときの先手玉に対するの差分
-	std::array<s32, 2> do_a_black(const Position& pos, const ExtBonaPiece ebp) {
+	std::array<s32, 2> do_a_black(const Position& pos, const ExtBonaPiece ebp, BonaPieceList& pieces) {
 		const Square sq_bk = pos.square<KING>(BLACK);
-		const auto* list0 = pos.eval_list()->piece_list_fb();
-		const int length = pos.eval_list()->length();
+		const auto* list0 = pieces.pieces[BLACK];
+		const int length = BonaPieceList::length();
 
 		const auto* pkppb = kpp[sq_bk][ebp.fb];
 		std::array<s32, 2> sum = { { pkppb[list0[0]][0], pkppb[list0[0]][1] } };
@@ -381,10 +383,10 @@ namespace Eval {
 	}
 
 	// 先手玉が移動したときの後手玉に対する差分
-	std::array<s32, 2> do_a_white(const Position& pos, const ExtBonaPiece ebp) {
+	std::array<s32, 2> do_a_white(const Position& pos, const ExtBonaPiece ebp, BonaPieceList& pieces) {
 		const Square sq_wk = pos.square<KING>(WHITE);
-		const auto* list1 = pos.eval_list()->piece_list_fw();
-		const int length = pos.eval_list()->length();
+		const auto* list1 = pieces.pieces[WHITE];
+		const int length = BonaPieceList::length();
 
 		const auto* pkppw = kpp[Inv(sq_wk)][ebp.fw];
 		std::array<s32, 2> sum = { { pkppw[list1[0]][0], pkppw[list1[0]][1] } };
@@ -394,9 +396,9 @@ namespace Eval {
 	}
 
 	// 玉以外の駒が移動したときの差分
-	EvalSum do_a_pc(const Position& pos, const ExtBonaPiece ebp) {
+	EvalSum do_a_pc(const Position& pos, const ExtBonaPiece ebp, BonaPieceList& pieces) {
 		/*
-			 移動した駒がm駒あるなら、これらの駒をeval_list()[]のn-1,n-2,…,n-mに移動させて、
+			 移動した駒がm駒あるなら、これらの駒を一時配列のn-1,n-2,…,n-mに移動させて、
 			 for(i=1..m)
 			   do_a_black(pos,n-i)
 			 みたいなことをすべきだが、mはたかだか2なので、
@@ -404,9 +406,9 @@ namespace Eval {
 		*/
 		const Square sq_bk = pos.square<KING>(BLACK);
 		const Square sq_wk = pos.square<KING>(WHITE);
-		const auto list0 = pos.eval_list()->piece_list_fb();
-		const auto list1 = pos.eval_list()->piece_list_fw();
-		const int length = pos.eval_list()->length();
+		const auto list0 = pieces.pieces[BLACK];
+		const auto list1 = pieces.pieces[WHITE];
+		const int length = BonaPieceList::length();
 
 		EvalSum sum;
 
@@ -432,8 +434,8 @@ namespace Eval {
 		__m256i sum0 = zero;
 		__m256i sum1 = zero;
 
-		// list0[38],list0[39],list1[38],list1[39]が0であることを期待したコード
-		ASSERT_LV3(list0[38] == 0);
+		// AVX2で末尾まで読み込むため、両リストの玉の枠は0であることを期待する。
+		ASSERT_LV3(list0[PIECE_NUMBER_BKING] == 0);
 
 		for (int i = 0; i < length ; i += 8)
 		{
@@ -457,7 +459,7 @@ namespace Eval {
 		sum0 = _mm256_add_epi32(sum0, _mm256_srli_si256(sum0, 8));
 		// sum0の上位128ビットと下位128ビットを足しあわせてsum0_128に代入する
 		__m128i sum0_128 = _mm_add_epi32(_mm256_extracti128_si256(sum0, 0), _mm256_extracti128_si256(sum0, 1));
-		// sum0_128の下位64ビットをdiff.p[1]にストアする
+		// sum0_128の下位64ビットを配列に取り出し、sum.p[0]に加算する。
 		std::array<int32_t, 2> sum0_array;
 		_mm_storel_epi64(reinterpret_cast<__m128i*>(&sum0_array), sum0_128);
 		sum.p[0] += sum0_array;
@@ -466,7 +468,7 @@ namespace Eval {
 		sum1 = _mm256_add_epi32(sum1, _mm256_srli_si256(sum1, 8));
 		// sum1の上位128ビットと下位128ビットを足しあわせてsum1_128に代入する
 		__m128i sum1_128 = _mm_add_epi32(_mm256_extracti128_si256(sum1, 0), _mm256_extracti128_si256(sum1, 1));
-		// sum1_128の下位64ビットをdiff.p[1]にストアする
+		// sum1_128の下位64ビットを配列に取り出し、sum.p[1]に加算する。
 		std::array<int32_t, 2> sum1_array;
 		_mm_storel_epi64(reinterpret_cast<__m128i*>(&sum1_array), sum1_128);
 		sum.p[1] += sum1_array;
@@ -494,41 +496,49 @@ namespace Eval {
 	}
 
 #if !defined(USE_EVAL_MAKE_LIST_FUNCTION)
-	void evaluateBody(const Position& pos)
+	void evaluateBody(const Position& pos, Classic::Accumulator& accumulator)
 	{
 		// 一つ前のノードからの評価値の差分を計算する。
 
-		auto now = pos.state();
-		auto prev = now->previous;
+		auto now = &accumulator;
+        now->materialValue = pos.material_value();
+		auto prev = accumulator.previous;
 
-		// nodeごとにevaluate()は呼び出しているので絶対に差分計算できるはず。
-		// 一つ前のnodeでevaluate()されているはず。
-		//
-		// root nodeではprevious == nullptrであるが、root nodeではPosition::set()でcompute_eval()
-		// を呼び出すので通常この関数が呼び出されることはない。
-		if (!prev->sum.evaluated())
+		// スタックの先頭、または直前の評価が未計算なら全計算する。
+		if (!prev || !prev->sum.evaluated())
 		{
-			// 全計算
-			compute_eval_impl(pos);
+			// 全計算し、結果をaccumulator.sumに保存する。
+			compute_eval_impl(pos, accumulator);
 
 			return;
-			// 結果は、pos->state().sumから取り出すべし。
 		}
 
-		// 遡るnodeは一つだけ
-		// ひとつずつ遡りながらsumKPPがVALUE_NONEでないところまで探してそこからの差分を計算することは出来るが
-		// 現状、探索部では毎node、evaluate()を呼び出すから問題ない。
+		// 差分計算には直前の累積値だけを使う。それより前へは遡らない。
 
-		auto& dp = now->dirtyPiece;
+		auto pieces = collect_bona_pieces(pos);
+        const auto& dirtyPiece = now->dirtyPiece;
+        struct {
+            ChangedBonaPiece changed_piece[2];
+            int slots[2];
+            int dirty_num;
+        } dp;
+        dp.dirty_num = dirtyPiece.count();
+        for (int i = 0; i < dp.dirty_num; ++i) {
+            dp.changed_piece[i] = dirtyPiece.change(i);
+            const BonaPiece bp = dp.changed_piece[i].new_piece.fb;
+            const auto* list = pieces.pieces[BLACK];
+            dp.slots[i] = int(std::find(list, list + PIECE_NUMBER_NB, bp) - list);
+            assert(dp.slots[i] < PIECE_NUMBER_NB);
+        }
 
 		// 移動させた駒は最大2つある。その数
 		int moved_piece_num = dp.dirty_num;
 
-		auto list0 = pos.eval_list()->piece_list_fb();
-		auto list1 = pos.eval_list()->piece_list_fw();
-		const int length = pos.eval_list()->length();
+		auto list0 = pieces.pieces[BLACK];
+		auto list1 = pieces.pieces[WHITE];
+		const int length = BonaPieceList::length();
 
-		auto dirty = dp.pieceNo[0];
+		auto dirty = dp.slots[0];
 
 		// 移動させた駒は王か？
 		if (dirty >= PIECE_NUMBER_KING)
@@ -606,7 +616,7 @@ namespace Eval {
 				diffp1 = _mm256_add_epi32(diffp1, _mm256_srli_si256(diffp1, 8));
 				// diffp1の上位128ビットと下位128ビットを足しあわせてdiffp1_128に代入する
 				__m128i diffp1_128 = _mm_add_epi32(_mm256_extracti128_si256(diffp1, 0), _mm256_extracti128_si256(diffp1, 1));
-				// diffp1_128の下位64ビットをdiff.p[1]にストアする
+				// diffp1_128の下位64ビットを配列に取り出し、diff.p[1]に加算する。
 				std::array<int32_t, 2> diffp1_sum;
 				_mm_storel_epi64(reinterpret_cast<__m128i*>(&diffp1_sum), diffp1_128);
 				diff.p[1] += diffp1_sum;
@@ -629,13 +639,13 @@ namespace Eval {
 				// 動かした駒が２つ
 				if (moved_piece_num == 2)
 				{
-					// 瞬間的にeval_listの移動させた駒の番号を変更してしまう。
-					// こうすることで前nodeのpiece_listを持たなくて済む。
+					// 瞬間的に入力配列の移動させた駒の番号を変更してしまう。
+					// こうすることで前nodeの入力配列を持たなくて済む。
 
-					const int listIndex_cap = dp.pieceNo[1];
-					diff.p[0] += do_a_black(pos, dp.changed_piece[1].new_piece);
+					const int listIndex_cap = dp.slots[1];
+					diff.p[0] += do_a_black(pos, dp.changed_piece[1].new_piece, pieces);
 					list0[listIndex_cap] = dp.changed_piece[1].old_piece.fb;
-					diff.p[0] -= do_a_black(pos, dp.changed_piece[1].old_piece);
+					diff.p[0] -= do_a_black(pos, dp.changed_piece[1].old_piece, pieces);
 					list0[listIndex_cap] = dp.changed_piece[1].new_piece.fb;
 				}
 
@@ -701,7 +711,7 @@ namespace Eval {
 				diffp0 = _mm256_add_epi32(diffp0, _mm256_srli_si256(diffp0, 8));
 				// diffp0の上位128ビットと下位128ビットを足しあわせてdiffp0_128に代入する
 				__m128i diffp0_128 = _mm_add_epi32(_mm256_extracti128_si256(diffp0, 0), _mm256_extracti128_si256(diffp0, 1));
-				// diffp0_128の下位64ビットをdiff.p[1]にストアする
+				// diffp0_128の下位64ビットを配列に取り出し、diff.p[0]に加算する。
 				std::array<int32_t, 2> diffp0_sum;
 				_mm_storel_epi64(reinterpret_cast<__m128i*>(&diffp0_sum), diffp0_128);
 				diff.p[0] += diffp0_sum;
@@ -719,15 +729,15 @@ namespace Eval {
 #endif
 
 				if (moved_piece_num == 2) {
-					const int listIndex_cap = dp.pieceNo[1];
-					diff.p[1] += do_a_white(pos, dp.changed_piece[1].new_piece);
+					const int listIndex_cap = dp.slots[1];
+					diff.p[1] += do_a_white(pos, dp.changed_piece[1].new_piece, pieces);
 					list1[listIndex_cap] = dp.changed_piece[1].old_piece.fw;
-					diff.p[1] -= do_a_white(pos, dp.changed_piece[1].old_piece);
+					diff.p[1] -= do_a_white(pos, dp.changed_piece[1].old_piece, pieces);
 					list1[listIndex_cap] = dp.changed_piece[1].new_piece.fw;
 				}
 			}
 
-			// sumの計算が終わったのでpos.state()->sumに反映させておく。(これがこの関数の返し値に相当する。)
+			// sumの計算が終わったのでaccumulator.sumに反映させておく。(これがこの関数の返し値に相当する。)
 			now->sum = diff;
 
 		} else {
@@ -735,21 +745,21 @@ namespace Eval {
 			// 王以外の駒が移動したケース
 			// 今回の差分を計算して、そこに加算する。
 
-			const int listIndex = dp.pieceNo[0];
+			const int listIndex = dp.slots[0];
 
 			// do_a_pc()の最適化の関係で使わない玉の情報を吹き飛ばし、0にする
-			list0[38] = static_cast<BonaPiece>(0);
-			list0[39] = static_cast<BonaPiece>(0);
-			list1[38] = static_cast<BonaPiece>(0);
-			list1[39] = static_cast<BonaPiece>(0);
+			list0[PIECE_NUMBER_BKING] = static_cast<BonaPiece>(0);
+			list0[PIECE_NUMBER_WKING] = static_cast<BonaPiece>(0);
+			list1[PIECE_NUMBER_BKING] = static_cast<BonaPiece>(0);
+			list1[PIECE_NUMBER_WKING] = static_cast<BonaPiece>(0);
 
-			auto diff = do_a_pc(pos, dp.changed_piece[0].new_piece);
+			auto diff = do_a_pc(pos, dp.changed_piece[0].new_piece, pieces);
 			if (moved_piece_num == 1) {
 
 				// 動いた駒が1つ。
 				list0[listIndex] = dp.changed_piece[0].old_piece.fb;
 				list1[listIndex] = dp.changed_piece[0].old_piece.fw;
-				diff -= do_a_pc(pos, dp.changed_piece[0].old_piece);
+				diff -= do_a_pc(pos, dp.changed_piece[0].old_piece, pieces);
 
 			} else {
 
@@ -758,18 +768,18 @@ namespace Eval {
 				auto sq_bk = pos.square<KING>(BLACK);
 				auto sq_wk = pos.square<KING>(WHITE);
 
-				diff += do_a_pc(pos, dp.changed_piece[1].new_piece);
+				diff += do_a_pc(pos, dp.changed_piece[1].new_piece, pieces);
 				diff.p[0] -= kpp[    sq_bk ][dp.changed_piece[0].new_piece.fb][dp.changed_piece[1].new_piece.fb];
 				diff.p[1] -= kpp[Inv(sq_wk)][dp.changed_piece[0].new_piece.fw][dp.changed_piece[1].new_piece.fw];
 
-				const PieceNumber listIndex_cap = dp.pieceNo[1];
+				const int listIndex_cap = dp.slots[1];
 				list0[listIndex_cap] = dp.changed_piece[1].old_piece.fb;
 				list1[listIndex_cap] = dp.changed_piece[1].old_piece.fw;
 
 				list0[listIndex] = dp.changed_piece[0].old_piece.fb;
 				list1[listIndex] = dp.changed_piece[0].old_piece.fw;
-				diff -= do_a_pc(pos, dp.changed_piece[0].old_piece);
-				diff -= do_a_pc(pos, dp.changed_piece[1].old_piece);
+				diff -= do_a_pc(pos, dp.changed_piece[0].old_piece, pieces);
+				diff -= do_a_pc(pos, dp.changed_piece[1].old_piece, pieces);
 
 				diff.p[0] += kpp[    sq_bk ][dp.changed_piece[0].old_piece.fb][dp.changed_piece[1].old_piece.fb];
 				diff.p[1] += kpp[Inv(sq_wk)][dp.changed_piece[0].old_piece.fw][dp.changed_piece[1].old_piece.fw];
@@ -788,28 +798,29 @@ namespace Eval {
 
 	}
 #else
-	// EvalListの組み換えを行なうときは差分計算をせずに(実装するのが大変なため)、毎回全計算を行なう。
-	void evaluateBody(const Position& pos)
+	// 入力配列の組み換えを行なうときは差分計算をせずに(実装するのが大変なため)、毎回全計算を行なう。
+	void evaluateBody(const Position& pos, Classic::Accumulator& accumulator)
 	{
-		compute_eval_impl(pos);
+		compute_eval_impl(pos, accumulator);
 	}
 #endif // USE_EVAL_MAKE_LIST_FUNCTION
 
 	// 評価関数
-	Value evaluate(const Position& pos)
+	Value evaluate(const Position& pos, Classic::AccumulatorStack& stack)
 	{
-		auto st = pos.state();
+		auto& accumulator = stack.latest();
+        auto st = &accumulator;
 		auto &sum = st->sum;
 
 		// すでに計算済(Null Moveなどで)であるなら、それを返す。
 		if (sum.evaluated())
 			return Value(sum.sum(pos.side_to_move()) / FV_SCALE);
-		// ここで未初期化な値が返っているなら、それはPosition::do_move()のところでVALUE_NOT_EVALUATEDを代入していないからだ。
+		// 未計算かどうかはAccumulatorStackのreset()/push()で設定する。
 
 		// 評価関数本体を呼び出して求める。
-		evaluateBody(pos);
+		evaluateBody(pos, accumulator);
 
-		ASSERT_LV5(pos.state()->materialValue == Eval::material(pos));
+		ASSERT_LV5(pos.material_value() == Eval::material(pos));
 		// 差分計算と非差分計算との計算結果が合致するかのテスト。(さすがに重いのでコメントアウトしておく)
 		// ASSERT_LV5(Value(st->sum.sum(pos.side_to_move()) / FV_SCALE) == compute_eval(pos));
 		
@@ -817,7 +828,7 @@ namespace Eval {
 		if (!(Value(st->sum.sum(pos.side_to_move()) / FV_SCALE) == compute_eval(pos)))
 		{
 			st->sum.p[0][0] = VALUE_NOT_EVALUATED;
-			evaluateBody(pos);
+			evaluateBody(pos, accumulator);
 		}
 #endif
 
@@ -830,44 +841,49 @@ namespace Eval {
 		return v;
 	}
 
-	void evaluate_with_no_return(const Position& pos)
+	void evaluate_with_no_return(const Position& pos, Classic::AccumulatorStack& stack)
 	{
 		// 評価関数の実験のときには、どうせ差分計算を行わないので、
 		// ここでevaluate()を呼ぶのは無駄である。
 
 #if !defined(USE_EVAL_MAKE_LIST_FUNCTION)
 		// まだ評価値が計算されていないなら
-		if (!pos.state()->sum.evaluated())
-			evaluate(pos);
+		if (!stack.latest().sum.evaluated())
+			evaluate(pos, stack);
 #else
-		// EvalListの組み換えを行なっているときは通常の差分計算ルーチンが機能しないので
+		// 入力配列の組み換えを行なっているときは通常の差分計算ルーチンが機能しないので
 		// 差分計算をするための何かをする必要がない。
 #endif
 	}
 
+    // 探索外からの評価は局面にキャッシュを残さず、その場で全計算する。
+    Value evaluate(const Position& pos) { return compute_eval(pos); }
+
+    void evaluate_with_no_return([[maybe_unused]] const Position& pos) {}
+
 	// 現在の局面の評価値の内訳を表示する。
 	void print_eval_stat(Position& pos)
 	{
-		cout << "--- EVAL STAT\n";
+		std::cout << "--- EVAL STAT\n";
 
 		Square sq_bk = pos.square<KING>(BLACK);
 		Square sq_wk = pos.square<KING>(WHITE);
 		const auto* ppkppb = kpp[sq_bk];
 		const auto* ppkppw = kpp[Inv(sq_wk)];
 
-		auto& pos_ = *const_cast<Position*>(&pos);
+		auto pieces = collect_bona_pieces(pos);
 
-		auto list_fb = pos_.eval_list()->piece_list_fb();
-		auto list_fw = pos_.eval_list()->piece_list_fw();
+		auto list_fb = pieces.pieces[BLACK];
+		auto list_fw = pieces.pieces[WHITE];
 
 		int i, j;
 		BonaPiece k0, k1, l0, l1;
 
-		const int length = pos_.eval_list()->length();
+		const int length = BonaPieceList::length();
 
 		// 38枚の駒を表示
 		for (i = 0; i < length ; ++i)
-			cout << int(list_fb[i]) << " = " << list_fb[i] << " , " << int(list_fw[i]) << " =  " << list_fw[i] << endl;
+			std::cout << int(list_fb[i]) << " = " << list_fb[i] << " , " << int(list_fw[i]) << " =  " << list_fw[i] << std::endl;
 
 		// 評価値の合計
 		EvalSum sum;
@@ -881,7 +897,7 @@ namespace Eval {
 
 		// KK
 		sum.p[2] = kk[sq_bk][sq_wk];
-		cout << "KKC : " << sq_bk << " " << sq_wk << " = " << kk[sq_bk][sq_wk][0] << " + " << kk[sq_bk][sq_wk][1] << endl;
+		std::cout << "KKC : " << sq_bk << " " << sq_wk << " = " << kk[sq_bk][sq_wk][0] << " + " << kk[sq_bk][sq_wk][1] << std::endl;
 
 		for (i = 0; i < length ; ++i)
 		{
@@ -904,8 +920,8 @@ namespace Eval {
 				tmp = _mm_cvtepi16_epi32(tmp);
 				sum.m[0] = _mm_add_epi32(sum.m[0], tmp);
 
-				cout << "BKPP : " << sq_bk << " " << k0 << " " << l0 << " = " << pkppb[l0][0] << " + " << pkppb[l0][1] << endl;
-				cout << "WKPP : " << sq_wk << " " << k1 << " " << l1 << " = " << pkppw[l1][0] << " + " << pkppw[l1][1] << endl;
+				std::cout << "BKPP : " << sq_bk << " " << k0 << " " << l0 << " = " << pkppb[l0][0] << " + " << pkppb[l0][1] << std::endl;
+				std::cout << "WKPP : " << sq_wk << " " << k1 << " " << l1 << " = " << pkppw[l1][0] << " + " << pkppw[l1][1] << std::endl;
 
 #else
 				sum.p[0] += pkppb[l0];
@@ -914,13 +930,13 @@ namespace Eval {
 			}
 			sum.p[2] += kkp[sq_bk][sq_wk][k0];
 
-			cout << "KKP : " << sq_bk << " " << sq_wk << " " << k0 << " = " << kkp[sq_bk][sq_wk][k0][0] << " + " << kkp[sq_bk][sq_wk][k0][1] << endl;
+			std::cout << "KKP : " << sq_bk << " " << sq_wk << " " << k0 << " = " << kkp[sq_bk][sq_wk][k0][0] << " + " << kkp[sq_bk][sq_wk][k0][1] << std::endl;
 
 		}
 
-		cout << "Material = " << pos.state()->materialValue << endl;
-		cout << sum;
-		cout << "---" << endl;
+		std::cout << "Material = " << pos.material_value() << std::endl;
+		std::cout << sum;
+		std::cout << "---" << std::endl;
 
 		// KKのKの値を出力する実験的コード
 //		kk_stat();
@@ -928,43 +944,6 @@ namespace Eval {
 	}
 
 
-	// 評価関数のそれぞれのパラメーターに対して関数fを適用してくれるoperator。
-	// パラメーターの分析などに用いる。
-	void foreach_eval_param(std::function<void(s32,s32)>f , int type)
-	{
-		// KK
-		if (type == -1 || type == 0)
-		{
-			for (u64 i = 0; i < (u64)SQ_NB * (u64)SQ_NB; ++i)
-			{
-				auto v = ((ValueKk*)kk)[i];
-				f(v[0], v[1]);
-
-				//if (v[0] == 0) cout << "v[0]==0" << (Square)(i / SQ_NB) << (Square)(i % SQ_NB) << endl;
-				//if (v[1] == 0) cout << "v[1]==0" << (Square)(i / SQ_NB) << (Square)(i % SQ_NB) << endl;
-			}
-		}
-
-		// KKP
-		if (type == -1 || type == 1)
-		{
-			for (u64 i = 0; i < (u64)SQ_NB * (u64)SQ_NB * (u64)fe_end; ++i)
-			{
-				auto v = ((ValueKkp*)kkp)[i];
-				f(v[0], v[1]);
-			}
-		}
-
-		// KPP
-		if (type == -1 || type == 2)
-		{
-			for (u64 i = 0; i < (u64)SQ_NB * (u64)fe_end * (u64)fe_end; ++i)
-			{
-				auto v = ((ValueKpp*)kpp)[i];
-				f(v[0], v[1]);
-			}
-		}
-	}
 
 } // namespace Eval
 } // namespace YaneuraOu

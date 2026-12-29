@@ -3,15 +3,15 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iosfwd>
+#include <iostream>
 #include <string>
 #include <vector>
 
 #include "../misc.h"
 
 namespace YaneuraOu {
-
-class ThreadPool;
 
 #if !STOCKFISH
 // config.hで設定した値などについて出力する。
@@ -24,7 +24,7 @@ struct ElapsedTimer {
     // startTimeを引数sで初期化する。
     ElapsedTimer(TimePoint s);
 
-    // タイマーを初期化する。以降、elapsed()でinit()してからの経過時間が得られる。
+    // タイマーを初期化する。以降、elapsed()でreset()してからの経過時間が得られる。
     void reset();
     // TimePointを指定して初期化する。この時刻からの経過時間が求められるようになる。
     void reset(TimePoint s);
@@ -48,7 +48,74 @@ namespace Tools {
 	// nameは"Hash" , "MateHash"などクリアしたいものの名前を書く。
 	// メモリクリアの途中経過が出力されるときにその名前(引数nameで渡している)が出力される。
 	// name == nullptrのとき、途中経過は表示しない。
-	void memclear(YaneuraOu::ThreadPool& threads, const char* name, void* table, std::size_t size);
+	// memclear
+
+	// 進捗を表示しながら並列化してゼロクリア
+	// ※ Stockfishのtt.cppのTranspositionTable::clear()にあるコードと同等のコード。
+	template<typename ThreadPoolType>
+	void memclear(ThreadPoolType& threads, const char* name_, void* table, size_t size)
+	{
+		// 未確保の表など、消去する領域がなければポインターを参照しない。
+		if (size == 0)
+			return;
+
+#if !defined(__EMSCRIPTEN__)
+
+		// Windows10では、このゼロクリアには非常に時間がかかる。
+		// malloc()時点ではメモリを実メモリに割り当てられておらず、
+		// 初回にアクセスするときにその割当てがなされるため。
+		// ゆえに、分割してゼロクリアして、一定時間ごとに進捗を出力する。
+
+		// Options["Threads"]が使用できるスレッド数とは限らない(ふかうら王など)
+		const size_t threadCount = threads.num_threads();
+
+		// スレッドがまだない場合も呼び出し元で確実にクリアする。
+		if (threadCount == 0)
+		{
+			if (name_ != nullptr)
+				sync_cout << "info string " + std::string(name_) + " : Start clearing on the calling thread , size =  " << size / (1024 * 1024) << "[MB]" << sync_endl;
+			std::memset(table, 0, size);
+			if (name_ != nullptr)
+				sync_cout << "info string " + std::string(name_) + " : Finish clearing." << sync_endl;
+			return;
+		}
+
+		if (name_ != nullptr)
+			sync_cout << "info string " + std::string(name_) + " : Start clearing with " << threadCount << " threads , size =  " << size / (1024 * 1024) << "[MB]" << sync_endl;
+
+		// マルチスレッドで並列化してクリアする。
+
+		for (size_t i = 0; i < threadCount; ++i)
+		{
+			threads.run_on_thread(i, [table, size, threadCount, i]() {
+				// それぞれのスレッドがhash tableの各パートをゼロ初期化する。
+				// start  : このスレッドによるゼロクリア開始位置
+				// stride : 各スレッドのゼロクリアするサイズ
+				// len    : このスレッドによるゼロクリアするサイズ。
+				//          strideと等しいが、最後のスレッドだけは端数を考慮し、
+				//			size - start のサイズだけクリアする必要がある。
+				const size_t stride = size / threadCount,
+				start = stride * i,
+				len = (i != threadCount - 1) ? stride : size - start;
+
+				std::memset((u8*)table + start, 0, len);
+			});
+		}
+
+		for (size_t i = 0; i < threadCount; ++i)
+			threads.wait_on_thread(i);
+
+		if (name_ != nullptr)
+			sync_cout << "info string " + std::string(name_) + " : Finish clearing." << sync_endl;
+
+#else
+		// yaneuraou.wasm
+		// pthread_joinによってブラウザのメインスレッドがブロックされるため、単一スレッドでメモリをクリアする処理に変更
+
+		std::memset(table, 0, size);
+#endif
+
+	}
 
 	// 途中での終了処理のためのwrapper
 	// コンソールの出力が完了するのを待ちたいので3秒待ってから::exit(EXIT_FAILURE)する。
@@ -70,6 +137,7 @@ namespace Tools {
 	class ProgressBar
 	{
 	public:
+		// 既定コンストラクタを使う場合、check()の前にreset()で件数を設定する。
 		ProgressBar(){}
 
 		// size_ : 全件でいくらあるかを設定する。
@@ -83,8 +151,8 @@ namespace Tools {
 		void check(std::uint64_t current);
 
 		// Progress Barの有効/無効を切り替える。
-		// "readyok"までにProgressBarが被るとよろしくないので
-		// learnコマンドとmakebookコマンドの時以外はオフでいいと思う。
+		// "readyok"までに進捗表示が重ならないよう、既定ではオフ。
+		// makebookコマンドの実行中に有効化する。
 		static void enable(bool b) { enable_ = b; }
 
 	private:
@@ -144,8 +212,7 @@ namespace Tools {
 	// ResultCodeを文字列化する。
 	std::string to_string(ResultCode);
 
-	// エラーを含む関数の返し値を表現する型
-	// RustにあるOption型のような何か
+	// 成功・EOF・エラーの結果コードを保持する型。
 	struct Result
 	{
 		constexpr Result(ResultCode code_) : code(code_) {}
@@ -182,7 +249,7 @@ namespace StringExtension
 	// Windowsだと_stricmp() , Linuxだとstrcasecmp()を使うのだが、
 	// 後者がどうも動作が怪しい。自前実装しておいたほうが無難。
 	// stricmpは、string case insensitive compareの略？
-	// s1==s2のとき0(false)を返す。
+	// 等しいときfalse、異なるときtrueを返す。大小関係は返さない。
 	bool stricmp(const std::string& s1, const std::string& s2);
 
 	// 行の末尾の"\r","\n",スペース、"\t"を除去した文字列を返す。
@@ -202,10 +269,10 @@ namespace StringExtension
 	void trim_number_inplace(std::string& s);
 
 	// 文字列をint化する。int化に失敗した場合はdefault_の値を返す。
-	int to_int(const std::string input, int default_);
+	int to_int(const std::string& input, int default_);
 
 	// 文字列をfloat化する。float化に失敗した場合はdefault_の値を返す。
-	float to_float(const std::string input, float default_);
+	float to_float(const std::string& input, float default_);
 
 	// スペース、タブなど空白に相当する文字で分割して返す。
 	std::vector<std::string> split(const std::string& input);

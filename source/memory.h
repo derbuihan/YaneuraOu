@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <new>
 #include <type_traits>
@@ -14,6 +15,12 @@
 
 #include "types.h"
 #include "misc.h"
+
+#if !STOCKFISH
+#if defined(_WIN64)
+#include <mutex>
+#endif
+#endif
 
 #if defined(_WIN64)
 
@@ -45,10 +52,17 @@
     #include <psapi.h>
 
 extern "C" {
+#if STOCKFISH
 using OpenProcessToken_t      = bool (*)(HANDLE, DWORD, PHANDLE);
 using LookupPrivilegeValueA_t = bool (*)(LPCSTR, LPCSTR, PLUID);
 using AdjustTokenPrivileges_t =
   bool (*)(HANDLE, BOOL, PTOKEN_PRIVILEGES, DWORD, PTOKEN_PRIVILEGES, PDWORD);
+#else
+// Windows APIのBOOL戻り値と呼び出し規約を宣言どおりに使う。
+using OpenProcessToken_t      = decltype(&::OpenProcessToken);
+using LookupPrivilegeValueA_t = decltype(&::LookupPrivilegeValueA);
+using AdjustTokenPrivileges_t = decltype(&::AdjustTokenPrivileges);
+#endif
 }
 #endif
 
@@ -68,64 +82,67 @@ constexpr usize HugePageSize = usize(1) << 30;
 
 
 // 通常のメモリ確保。alignmentされたsize[byte]のメモリを確保する。
-// 💡 AlignedPtrから内部的に呼び出して使うために用意されている。この関数は直接呼び出されない。
+// make_unique_aligned()の内部や、大きなページを使わないメモリ確保経路から呼ぶ。
 void* std_aligned_alloc(usize alignment, usize size);
 void  std_aligned_free(void* ptr);
 
 // Memory aligned by page size, min alignment: 4096 bytes
 // 大きなメモリの確保用のalloc/free。4096 bytes単位でalignmentされていることは保証されている。
-// ⇨ この関数は置換表のメモリ確保のために使われる。
+// 置換表やWorkerなどのメモリ確保に使われる。
 // 💡 Windowsのlarge pages allocの機能が使えるなら、それを用いる。
 void* aligned_large_pages_alloc_with_hint(usize size, bool hugePageHint);
 void* aligned_large_pages_alloc(usize size);
 void  aligned_large_pages_free(void* mem);
 
-// 現環境でlarge pagesが使えるか判定して返す。
+// WindowsではLarge Pagesの試験確保が成功するかを返す。
+// LinuxではMADV_HUGEPAGEが定義されているかを返し、実際の適用は保証しない。
+// それ以外の環境ではfalseを返す。
 bool has_large_pages();
 
 // Frees memory which was placed there with placement new.
 // Works for both single objects and arrays of unknown bound.
-
-// placement new によって確保されたメモリを解放します。
-// 単一オブジェクトにも、サイズ不明の配列にも対応します。
-
+// placement newで構築したメモリを解放する。単一オブジェクトと要素数不定の配列に対応する。
+// ここでは単一オブジェクトを扱う。配列にはmemory_deleter_array()を使う。
 template<typename T, typename FREE_FUNC>
 void memory_deleter(T* ptr, FREE_FUNC free_func) {
     if (!ptr)
         return;
 
     // Explicitly needed to call the destructor
+    // デストラクタを明示的に呼び出す必要がある。
     if constexpr (!std::is_trivially_destructible_v<T>)
         ptr->~T();
 
     free_func(ptr);
 }
 
+// For trivial destructible types we don't need to store the array size,
+// since we don't need to destroy each object individually. However,
+// for non trivial objects we need to call the destructor explictly for each element
+// for which we need to know the size.
+// 自明なデストラクターを持つ型は要素ごとの破棄が不要なので、配列長を保存しない。
+// それ以外の型では配列長を保存し、解放時に各要素のデストラクターを呼ぶ。
+template<typename T, bool = std::is_trivially_destructible_v<T>>
+inline constexpr usize array_header_size = std::max(sizeof(usize), alignof(T));
+
+template<typename T>
+inline constexpr usize array_header_size<T, true> = 0;
+
 // Frees memory which was placed there with placement new.
 // Works for both single objects and arrays of unknown bound.
-
-// placement new を使って確保したメモリを解放します。
-// 単一のオブジェクトにも、不定長の配列にも対応します。
-
+// placement newで構築したメモリを解放する。単一オブジェクトと要素数不定の配列に対応する。
+// ここでは配列を扱う。単一オブジェクトにはmemory_deleter()を使う。
 template<typename T, typename FREE_FUNC>
 void memory_deleter_array(T* ptr, FREE_FUNC free_func) {
     if (!ptr)
         return;
 
-
-    // Move back on the pointer to where the size is allocated
-	// 配列サイズが格納されている位置までポインタを戻します
-
-	const usize array_offset = std::max(sizeof(usize), alignof(T));
-    char*        raw_memory   = reinterpret_cast<char*>(ptr) - array_offset;
+    char* const raw_memory = reinterpret_cast<char*>(ptr) - array_header_size<T>;
 
     if constexpr (!std::is_trivially_destructible_v<T>)
     {
-        const usize size = *reinterpret_cast<usize*>(raw_memory);
-
-        // Explicitly call the destructor for each element in reverse order
-        for (usize i = size; i-- > 0;)
-            ptr[i].~T();
+        const usize size = *std::launder(reinterpret_cast<usize*>(raw_memory));
+        std::destroy_n(std::reverse_iterator(ptr + size), size);
     }
 
     free_func(raw_memory);
@@ -152,18 +169,18 @@ inline std::enable_if_t<std::is_array_v<T>, std::remove_extent_t<T>*>
 memory_allocator(ALLOC_FUNC alloc_func, usize num) {
     using ElementType = std::remove_extent_t<T>;
 
-    const usize array_offset = std::max(sizeof(usize), alignof(ElementType));
+    constexpr usize array_offset = array_header_size<ElementType>;
 
-    // Save the array size in the memory location
-    // 確保した領域の先頭に配列の要素数を保存する。
-    // 配列の要素数と要素本体に必要なバイト数を合わせて確保する。
-    const usize bytes      = array_offset + num * sizeof(ElementType);
+    // ensure size is not 0
+    // 要素数0でも、0バイトの確保要求にはしない。
+    const usize bytes = std::max(array_offset + num * sizeof(ElementType), alignof(ElementType));
     char*       raw_memory = reinterpret_cast<char*>(alloc_func(bytes));
     if (raw_memory == nullptr)
         report_failed_allocation(bytes);
     ASSERT_ALIGNED(raw_memory, alignof(T));
 
-    new (raw_memory) usize(num);
+    if constexpr (!std::is_trivially_destructible_v<ElementType>)
+        new (raw_memory) usize(num);
 
     for (usize i = 0; i < num; ++i)
         new (raw_memory + array_offset + i * sizeof(ElementType)) ElementType();
@@ -341,6 +358,16 @@ inline void* mmap_huge_aligned(usize size, int flags, int fd = -1, off_t offset 
 
 #if defined(_WIN32)
 
+#if !STOCKFISH
+#if defined(_WIN64)
+// プロセストークンの権限変更は、呼び出し元のテンプレート型に関係なく直列化する。
+inline std::mutex& large_page_privilege_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+#endif
+#endif
+
 template<typename FuncYesT, typename FuncNoT>
 auto windows_try_with_large_page_privileges([[maybe_unused]] FuncYesT&& fyes, FuncNoT&& fno) {
 
@@ -379,12 +406,26 @@ auto windows_try_with_large_page_privileges([[maybe_unused]] FuncYesT&& fyes, Fu
     // We need SeLockMemoryPrivilege, so try to enable it for the process
     // プロセスでSeLockMemoryPrivilegeを有効にする。
 
+#if !STOCKFISH
+    // 他スレッドが権限を戻す前に、この確保と元の状態への復元を完了する。
+    std::lock_guard lock(large_page_privilege_mutex());
+#endif
+
     if (!OpenProcessToken_f(  // OpenProcessToken()
           GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hProcessToken))
         return fno();
 
+#if STOCKFISH
     if (!LookupPrivilegeValueA_f(nullptr, "SeLockMemoryPrivilege", &luid))
         return fno();
+#else
+    if (!LookupPrivilegeValueA_f(nullptr, "SeLockMemoryPrivilege", &luid))
+    {
+        // OpenProcessTokenで取得したハンドルを、失敗時にも解放する。
+        CloseHandle(hProcessToken);
+        return fno();
+    }
+#endif
 
     TOKEN_PRIVILEGES tp{};
     TOKEN_PRIVILEGES prevTp{};
@@ -400,10 +441,21 @@ auto windows_try_with_large_page_privileges([[maybe_unused]] FuncYesT&& fyes, Fu
     // AdjustTokenPrivileges()の成功だけでは権限を取得できたとは限らないため、
     // GetLastError()も確認する。
 
+#if STOCKFISH
     if (!AdjustTokenPrivileges_f(hProcessToken, FALSE, &tp, sizeof(TOKEN_PRIVILEGES), &prevTp,
                                  &prevTpLen)
         || GetLastError() != ERROR_SUCCESS)
         return fno();
+#else
+    if (!AdjustTokenPrivileges_f(hProcessToken, FALSE, &tp, sizeof(TOKEN_PRIVILEGES), &prevTp,
+                                 &prevTpLen)
+        || GetLastError() != ERROR_SUCCESS)
+    {
+        // 権限を取得できない通常のフォールバックでもハンドルを残さない。
+        CloseHandle(hProcessToken);
+        return fno();
+    }
+#endif
 
     auto&& ret = fyes(largePageSize);
 

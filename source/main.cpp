@@ -1,12 +1,12 @@
-﻿//#include <iostream>
-//#include "bitboard.h"
-//#include "position.h"
+﻿#include <string>
+
+#include "attacks.h"
+#include "bitboard.h"
+#include "engine.h"
 #include "misc.h"
 #include "extra/system_io.h"
-#include "search.h"
-#include "thread.h"
-#include "tt.h"
 #include "position.h"
+#include "types.h"
 #include "usi.h"
 
 using namespace YaneuraOu;
@@ -30,16 +30,12 @@ namespace
 //  main()
 // ----------------------------------------
 
-// main関数は、namespaceに入れてはならない。(それをするとWindowsアプリ扱いされてしまう)
+// C++のmain関数はグローバル名前空間に定義する必要がある。
 int main(int argc, char* argv[])
 {
 	// CommandLineにはglobal objectがあるので、これに設定しておく。
 	CommandLine::g.set_arg(argc, argv);
 
-	#if 0
-	// 起動直後にソフト名と作者の出力。
-    //std::cout << engine_info() << std::endl;
-	#endif
 	// 📌 やねうら王ではMultiEngineを採用しており、
 	//     このタイミングではエンジン名が確定しないから出力できない。
 
@@ -49,10 +45,19 @@ int main(int argc, char* argv[])
 	// -- 全体的な初期化
 
 	Bitboards::init();
+	Attacks::init();
 	Position::init();
 
-	// 自作Engineのentry point(これはEngineFuncRegisterを用いて登録されている。)
-	YaneuraOu::run_engine_entry();
+    // ビルド対象のエンジンを生成し、共通のUSIループで動かす。
+    auto engine = make_engine();
+    auto usi = std::make_unique<USIEngine>(*engine);
+    usi->enqueue_startup_commands(CommandLine::g);
+#if defined(__EMSCRIPTEN__)
+    // main()が戻った後もJSから利用できるよう、両インスタンスを保持する。
+    wasm_keep_alive(std::move(engine), std::move(usi));
+#else
+    usi->loop();
+#endif
 
 	return 0;
 }

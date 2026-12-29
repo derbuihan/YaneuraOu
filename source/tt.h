@@ -10,6 +10,10 @@
 namespace YaneuraOu {
 
 class ThreadPool;
+#if !STOCKFISH
+namespace Generic { class ThreadPool; }
+class Position;
+#endif
 
 // cf.【決定版】コンピュータ将棋のHASHの概念について詳しく : http://yaneuraou.yaneu.com/2018/11/18/%E3%80%90%E6%B1%BA%E5%AE%9A%E7%89%88%E3%80%91%E3%82%B3%E3%83%B3%E3%83%94%E3%83%A5%E3%83%BC%E3%82%BF%E5%B0%86%E6%A3%8B%E3%81%AEhash%E3%81%AE%E6%A6%82%E5%BF%B5%E3%81%AB%E3%81%A4%E3%81%84%E3%81%A6/
 
@@ -25,7 +29,8 @@ struct Cluster;
 // We clearly separate TTData, a local copy of an entry, from TTWriter, which
 // writes to the global table.
 
-// エンジンとそのすべてのスレッドに対して、グローバルなハッシュテーブルは1つだけ存在する。
+// 各エンジンはハッシュテーブルを1つ保持し、そのエンジンの全探索スレッドで共有する。
+// やねうら王では置換表はEngineのメンバーであり、プロセス全体のグローバル変数ではない。
 // 特にチェスでは、TTへのアクセスを同期するための時間が思考時間を消費し、
 // 結果としてEloを低下させるため、スレッド間でTTを読み書きする際の競合を許容している。
 // ハッシュテーブルである以上、衝突は起こり得るし、それによってチェスの対局上の
@@ -49,23 +54,23 @@ struct Cluster;
 // そのため、TT.probe()で取り出すときにこの16bitを32bitに拡張して返す。
 
 struct TTData {
-	Move   move;
-	Value  value, eval;
-	Depth  depth;
-	Bound  bound;
-	bool   is_pv;
+    Move  move;
+    Value value, eval;
+    Depth depth;
+    Bound bound;
+    bool  is_pv;
 
-	TTData() = delete;
+    TTData() = delete;
 
-	// clang-format off
-	TTData(Move m, Value v, Value ev, Depth d, Bound b, bool pv) :
-		move(m),
-		value(v),
-		eval(ev),
-		depth(d),
-		bound(b),
-		is_pv(pv) {}
-	// clang-format on
+    // clang-format off
+    TTData(Move m, Value v, Value ev, Depth d, Bound b, bool pv) :
+        move(m),
+        value(v),
+        eval(ev),
+        depth(d),
+        bound(b),
+        is_pv(pv) {}
+    // clang-format on
 };
 
 
@@ -77,15 +82,17 @@ struct TTData {
 // 書き込みは「保証」されない。チェスの観点から、新しいデータは古いデータよりも
 // 重要度が低いと判断し、書き込みを行わない場合がある。
 struct TTWriter {
-public:
+   public:
     void write(Key k, Value v, bool pv, Bound b, Depth d, Move m, Value ev, u8 generation8);
     void penalize(int penalty);  // decrement stored depth by the penalty
+    // 格納された深さからpenaltyを減算する。
 
-private:
-	friend class TranspositionTable;
+   private:
+    friend class TranspositionTable;
 
-	// コンストラクタで渡されたcl,idx。最後、cluster[index]にwriteで書き戻す。
-	Cluster* cluster;
+    // コンストラクタで渡されたクラスターとエントリーの番号。
+    // write()はcluster->entry[index]へ書き込む。
+    Cluster* cluster;
     int      index;
 
     TTWriter(Cluster* cl, int idx);
@@ -95,22 +102,33 @@ private:
 //               置換表本体
 // ============================================================
 
-// TT_ENTRYをClusterSize個並べて、クラスターをつくる。
-// このクラスターのTT_ENTRYは同じhash keyに対する保存場所である。(保存場所が被ったときに後続のTT_ENTRYを使う)
-// このクラスターが、clusterCount個だけ確保されている。
+// ClusterSize個のTTEntryからなるClusterを、clusterCount個確保する。
+// キーから求めた同じClusterに複数の局面が割り当てられることがある。
+// その中から保存したキーの一部が一致するエントリ、または置換対象を探す。
 class TranspositionTable {
 
-public:
-	~TranspositionTable() { aligned_large_pages_free(table); }
+   public:
+#if !STOCKFISH
+    // 確保領域はこのインスタンスが所有する。複製や移動はサポートしない。
+    TranspositionTable() = default;
+    TranspositionTable(const TranspositionTable&) = delete;
+    TranspositionTable& operator=(const TranspositionTable&) = delete;
+    TranspositionTable(TranspositionTable&&) = delete;
+    TranspositionTable& operator=(TranspositionTable&&) = delete;
+#endif // !STOCKFISH
+    ~TranspositionTable() { aligned_large_pages_free(table); }
 
 	// Set TT size in MiB
 	// 置換表のサイズを変更する。mbSize == 確保するメモリサイズ。[MiB]単位。
 
 #if STOCKFISH
     void resize(usize mbSize, ThreadPool& threads);
-#else
+#elif defined(YANEURAOU_ENGINE)
     void resize(usize mbSize, ThreadPool& threads, bool force = false);  // Set TT size in MiB
 #endif
+#if !STOCKFISH
+    void resize(usize mbSize, Generic::ThreadPool& threads, bool force = false);
+#endif // !STOCKFISH
 
 	// Re-initialize memory, multithreaded
 	// メモリを再初期化、マルチスレッド対応
@@ -118,26 +136,31 @@ public:
 	// 置換表のエントリーの全クリア
 	// 並列化してクリアするので高速。
 
-	void clear(ThreadPool& threads);                  // Re-initialize memory, multithreaded
+#if defined(YANEURAOU_ENGINE)
+    void clear(ThreadPool& threads);
+#endif // defined(YANEURAOU_ENGINE)
+#if !STOCKFISH
+    void clear(Generic::ThreadPool& threads);
+#endif // !STOCKFISH
 
     // Must be called at the beginning of each root search to track entry aging
-	// エントリのエイジングを追跡するために、各ルート検索の開始時にこれを呼び出す必要があります。
-	// ⇨ 新しい探索ごとにこの関数を呼び出す。(generationを加算する。)
+    // エントリのエイジングを追跡するために、各ルート検索の開始時にこれを呼び出す必要があります。
+    // ⇨ 新しい探索ごとにこの関数を呼び出す。(generationを加算する。)
 
-	void new_search();
+    void new_search();
 
-	// The current age, used when writing new data to the TT
-	// 新しいデータをTTに書き込む際に使用される現在のエイジ
+    // The current age, used when writing new data to the TT
+    // 新しいデータをTTに書き込む際に使用される現在のエイジ
 
-	u8 generation() const;
+    u8 generation() const;
 
     // Approximate what fraction of entries (permille) have been written to
     // during this root search.
 
-	// このルート探索中に書き込まれたエントリの割合（パーミル単位）を概算します。
-	// ⇨ 置換表の使用率を1000分率で返す。(USIプロトコルで統計情報として出力するのに使う)
+    // maxAge以下の世代差を持つエントリの割合を千分率で概算する。
+    // maxAgeの既定値0では、現在の探索世代に書き込まれたエントリを数える。
 
-	int hashfull(int maxAge = 0) const;
+    int hashfull(int maxAge = 0) const;
 
     // `probe(key)` is the primary method: given a board position, we lookup
     //  its entry in the table, and return a tuple of:
@@ -151,20 +174,18 @@ public:
 	//   3) このエントリへのライターオブジェクト
 
 	// 置換表のなかから与えられたkeyに対応するentryを探す。
-	// 見つかったならfound == trueにしてそのTT_ENTRY*を返す。
-	// 見つからなかったらfound == falseで、このとき置換表に書き戻すときに使うと良いTT_ENTRY*を返す。
+	// ヒットの有無、データのコピー、書き戻し先を指すTTWriterを返す。
+	// ヒットしなかった場合も、置換候補へ書き込むためのTTWriterを返す。
 	// Positionのキー幅によらず、TTでは下位64bitをキーとして使用する。
 	//
 	// ⇨ このprobe()でTTの内部状態が変更されないことは保証されている。(されるようになった)
 
 #if STOCKFISH
-    std::tuple<bool, TTData, TTWriter> probe(
-          const Key key) const;  // The main method, whose retvals separate local vs global objects
+    std::tuple<bool, TTData, TTWriter> probe(const Key key) const;
 #else
 	// やねうら王では、probeするときに pos も渡す必要がある。
-	// これは、以下の2つの目的。
-	// 1. 手番情報が必要
-	// 2. 置換表に格納されている指し手(16-bit)をMove(32-bit)化して返す必要がある
+	// 置換表に格納された16bitの指し手を、局面の駒情報を使って32bitのMoveへ拡張するため。
+	// TTクラスタの先後分離には、posではなくkeyのbit0を使う。
 	std::tuple<bool, TTData, TTWriter> probe(const Key key, const Position& pos) const;
 #endif
 
@@ -176,8 +197,8 @@ public:
 
 		keyを元にClusterのindexを求めて、そのCluster* を返す。
 
-		Stockfishとは違い、引数にこの局面の手番(side_to_move)を渡しているのは、
-		手番をCluster indexのbit 0に埋めることで、手番が異なれば、異なる
+		Stockfishとは違い、keyのbit0に格納した手番をCluster indexのbit0に埋めることで、
+		手番が異なれば、異なる
 		TT Clusterになることを保証するため。
 
 		これは、将棋では駒の移動が上下対称ではないので、先手の指し手が(TT raceで)
@@ -185,15 +206,7 @@ public:
 		必要になって嫌だからである。
 	*/ 
 
-#if STOCKFISH
     Cluster* get_cluster(const Key key) const;
-#else
-	// 🌈 やねうら王では、
-	// 手番のよってTTを分割しているので、side_to_moveが引数として必要となる。
-	Cluster* get_cluster(const Key key, Color side_to_move) const;
-#endif
-
-	static void UnitTest(Test::UnitTester& unittest, IEngine& engine);
 
 private:
 	friend struct TTEntry;
@@ -202,18 +215,20 @@ private:
 	// Stockfishはresize()ごとに毎回新しく置換表を確保するが、やねうら王では
 	// そこは端折りたいので、毎回は確保しない。そのため前回サイズがここに格納されていないと
 	// 再確保すべきかどうかの判定ができない。ゆえに0で初期化しておく。
-	usize clusterCount
-#if !STOCKFISH
-		= 0
+#if STOCKFISH
+    usize    clusterCount;
+#else
+    usize    clusterCount = 0;
 #endif
-;
 
 	// 確保されているClusterの先頭(alignされている)
-	// Stockfishではmemをコンストラクタで初期化していないが、初期化しておいたほうが
-	// 不用意に使った場合に確実にアクセス保護違反で落ちるので都合が良い。
-	Cluster* table = nullptr;
+	// Stockfishと同じくnullptrで初期化し、未確保であることを示す。
+#if !STOCKFISH
+    void resize_impl(usize mbSize, bool force);
+#endif // !STOCKFISH
+    Cluster* table = nullptr;
 
-	// ⇨ 世代カウンター。new_search()のごとに1ずつ加算する。TTEntry::save()で用いる。
+	// 世代カウンター。new_search()で進め、TTWriter::write()で保存する。
 	u8 generation8 = 0;
 };
 

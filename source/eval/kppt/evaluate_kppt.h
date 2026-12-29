@@ -7,8 +7,10 @@
 
 #if defined (EVAL_KPPT)
 
+#include <array>
+#include <cstdint>
+
 #include "../../evaluate.h"
-#include "../evaluate_common.h"
 
 namespace YaneuraOu {
 namespace Eval {

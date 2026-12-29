@@ -1,20 +1,22 @@
 ﻿#ifndef USI_H_INCLUDED
 #define USI_H_INCLUDED
 
+#include <functional>
 #include <iostream>
 #include <string>
 #include <string_view>
-
-#include "engine.h"
-#include "misc.h"
-#include "search.h"
 
 #if !STOCKFISH
 #if defined(__EMSCRIPTEN__)
 #include <memory>
 #endif
 #include <queue>
+#include <vector>
 #endif
+
+#include "engine.h"
+#include "misc.h"
+#include "search.h"
 
 namespace YaneuraOu {
 
@@ -37,43 +39,50 @@ constexpr auto StartFEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 
 // このclassがEngineを内包していて、USIメッセージのハンドラを処理して
 // 内包しているEngineに対して司令を送る。
 class USIEngine {
-public:
+   public:
 
 #if STOCKFISH
-	// 📝 やねうら王では、CommandLine::gを見れば良いので、argc,argvは引数として渡さないことにした。
-	//     また、ここでやっている初期化は不要になったのでコンストラクタ自体を削除。
-	USIEngine(CommandLine cli);
+    // 📝 やねうら王ではCommandLine::gを用い、生成済みのEngineを渡す。
+    USIEngine(CommandLine cli);
 #else
-	 // USIEngine classから使うEngine。
-	 // 📌 やねうら王独自。エンジンの実装を変更できるように、
-	 //     IEngine(エンジン interface)を渡し、エンジンを動的に切り替えたり、
-	 //     複数の異なるエンジンから成るUSIEngineを同時に使うことができるようにする。
-	 void set_engine(IEngine& _engine);
+    // EngineはUSIEngineより長く生存させる。複数エンジンにはそれぞれUSIEngineを用意する。
+    // 従来の USIEngine usi; usi.set_engine(engine); は USIEngine usi(engine); に変更する。
+    explicit USIEngine(IEngine& engine);
+    // "position"を除くUSI局面指定を解析してエンジンに設定する。
+    static std::optional<PositionSetError> set_position(IEngine& engine, std::istream& input);
+    // Engineとの接続とコマンド処理の状態を別のUSIEngineに複製しない。
+    USIEngine(const USIEngine&) = delete;
+    USIEngine(USIEngine&&) = delete;
+    USIEngine& operator=(const USIEngine&) = delete;
+    USIEngine& operator=(USIEngine&&) = delete;
 #endif
 
-	// main threadをUSIメッセージの受信のために待機させる。
-	// "quit"コマンドが送られてくるまでこのループは抜けない。
-	// 📝 wasmではブラウザのメインスレッドをブロックできないため、この関数は何もしない。
-	//     代わりにwasm_pre.jsからusi_command()経由でexec_command_from_js()が呼び出される。
-	void loop();
+    // main threadをUSIメッセージの受信のために待機させる。
+    // "quit"コマンド、または標準入力のEOFでループを抜ける。
+    // 📝 wasmではコンソールを初期化するが、ブラウザのメインスレッドをブロックしないよう
+    //     コマンドの受信ループは実行しない。代わりにwasm_pre.jsから
+    //     usi_command()経由でexec_command_from_js()が呼び出される。
+    void loop();
 
-	// --------------------
-	// USI関係の記法変換部
-	// --------------------
+    // --------------------
+    // USI関係の記法変換部
+    // --------------------
 
-	// 詰みやそれに類似した特別なスコアの処理なしに、Valueを整数のセントポーン数に変換する。
+    // 詰みやそれに類似した特別なスコアの処理なしに、Valueを整数のセントポーン数に変換する。
 #if STOCKFISH
-	static int         to_cp(Value v, const Position& pos);
+    static int         to_cp(Value v, const Position& pos);
     // 📝 やねうら王では、Position&は不要。
 #else
-	static int   to_cp(Value v);
+    static int   to_cp(Value v);
 #endif
 
     // USIプロトコルで用いるscoreにScore構造体の内容を変換する。
     static std::string format_score(const Score& s);
 
-	// USIプロトコルで使うマス目文字列に変換する。
+#if STOCKFISH
+    // チェスのマス表記に変換する。将棋では使わない。
     static std::string square(Square s);
+#endif
 
     // USIプロトコルで使う指し手文字列に変換する。
 #if STOCKFISH
@@ -88,21 +97,23 @@ public:
     static std::string wdl(Value v, const Position& pos);
 #endif
 
-	// string全体を小文字化して返す。
+#if STOCKFISH
+    // string全体を小文字化して返す。将棋の指し手では駒種の大文字を保持する。
     static std::string to_lower(std::string str);
+#endif
 
-    // USIの指し手文字列をMove型の変換する。
-    // 合法手でなければMove::noneを返すようになっている。
-    // 💡 合法でない指し手の場合、エラーである旨を出力する。
+    // USIの指し手文字列をMove型に変換する。
+    // resign、win、null moveの表記も受け付ける。
+    // それ以外で合法手に変換できない場合はエラーを出力し、Move::none()を返す。
     static Move to_move(const Position& pos, std::string str);
 
 #if !STOCKFISH
-	// USI形式から指し手への変換。本来この関数は要らないのだが、
-    // 棋譜を大量に読み込む都合、この部分をそこそこ高速化しておきたい。
+    // USI形式の通常の指し手をMove16に変換する。局面を参照せず、合法性は確認しない。
+    // 定跡や棋譜の読み込みにも使う。変換できない場合はMove16::none()を返す。
     static Move16 to_move16(const std::string& str);
 #endif
 
-	// "go"の後続文字列を解析して、それを反映させたSearch::LimitsTypeを返す。
+    // "go"の後続文字列を解析して、それを反映させたSearch::LimitsTypeを返す。
     Search::LimitsType parse_limits(std::istream& is);
 
     // エンジンオプション設定を取得する
@@ -113,25 +124,12 @@ public:
     // 🌈 やねうら王独自 🌈
     // --------------------
 
-	// cpからValueへ。to_cpの逆変換。
-	static Value cp_to_value(int v);
-
-	// スコアを歩の価値を100として正規化して出力する。
-	// MATEではないスコアなら"cp x"のように出力する。
-	// MATEのスコアなら、"mate x"のように出力する。
-	// 
-	static std::string value(Value v);
-
-    // USIの指し手文字列などに使われている盤上の升を表す文字列をSquare型に変換する
-    // 変換できなかった場合はSQ_NBが返る。高速化のために用意した。
-    static Square usi_to_sq(char f, char r);
-
-    // USIプロトコルのマス目文字列をSquare型に変換する。
-    // 変換できない文字である場合、SQ_NBを返す。
-    static Square to_square(const std::string& str);
+    // cpからValueへ換算する。通常値はto_cpと逆向きの換算だが、整数除算で丸めが生じる。
+    // 詰み領域の値は換算せずそのまま返す。
+    static Value cp_to_value(int v);
 
     // Move16をUSIプロトコルで使う文字列に変換する。
-    static std::string move(Move16 m /*, bool chess960*/);
+    static std::string move(Move16 m);
 
     // vector<Move>をUSIプロトコルで使う文字列に変換する。
     static std::string move(const std::vector<Move>& moves);
@@ -146,31 +144,26 @@ public:
     // 単一エンジン起動用に、コマンドラインとstartup.txtのUSIコマンドをコマンドキューに積む。
     void enqueue_startup_commands(const CommandLine& cli);
 
-	// このclassのUnitTest。
-	static void UnitTest(Test::UnitTester& tester, IEngine& engine);
-
 #if defined(__EMSCRIPTEN__)
-	// yaneuraou.wasm : JS側から渡されたUSIコマンドを1つ実行する。
-	// 戻り値はそのままwasm_pre.jsに返る。
-	//   0 : 受理した。
-	//   1 : まだ実行できない。あとで再送してもらう。
-	int exec_command_from_js(const std::string& cmd);
+    // yaneuraou.wasm : USIコマンドを1つ実行し、0を返す。
+    // USER_ENGINEでは専用スレッドから呼ばれる。
+    // 外側のusi_command()は、未初期化または処理中なら1を返して再送を要求する。
+    int exec_command_from_js(const std::string& cmd);
 #endif
 #endif
 
-private:
+   private:
 
-	// 内包している思考エンジン
+    // 内包している思考エンジン
 #if STOCKFISH
-	// main関数にコマンドラインから渡された引数
-	Engine engine;
+    // main関数にコマンドラインから渡された引数
+    Engine      engine;
 
-	CommandLine cli;
-	// 🌈 やねうら王では、CommandLine::gを用いるから、このclassが保持する必要がない。
+    CommandLine cli;
+    // 🌈 やねうら王では、CommandLine::gを用いるから、このclassが保持する必要がない。
 #else
-	// 🌈 やねうら王ではengineを切り替えられるようにIEngineをくるんだ
-	//     EngineWrapperというclassを用いる。
-	EngineWrapper engine;
+    // 参照先のEngineは呼び出し側が所有する。
+    IEngine& engine;
 
     // 先行入力されたUSIコマンド。尽きれば標準入力から入力する。
     std::queue<std::string> pending_commands;
@@ -182,27 +175,28 @@ private:
 
     std::string currentCmd;
 
-	// string_viewを"\n"で複数行に分割して、それを"info string .."の形で出力する。
-	static void print_info_string(std::string_view str);
+    // string_viewを"\n"で複数行に分割して、それを"info string .."の形で出力する。
+    static void print_info_string(std::string_view str);
 
-	// --------------------
-	// USI command handlers
-	// --------------------
+    // --------------------
+    // USI command handlers
+    // --------------------
 
-	// USIプロトコルのコマンドに対応するhandler
-	// USIプロトコルのコマンド名がそのまま関数名になっている。
+    // USIプロトコルのコマンドに対応するhandler
+    // USIプロトコルのコマンド名がそのまま関数名になっている。
 
-	void          go(std::istringstream& is);
-	void          bench(std::istream& args);
-	void          benchmark(std::istream& args);
-	void          position(std::istringstream& is);
-	void          setoption(std::istringstream& is);
-	u64 perft(const Search::LimitsType&);
+    void go(std::istringstream& is);
+    void bench(std::istream& args);
+    void benchmark(std::istream& args);
+    void position(std::istringstream& is);
+    void setoption(std::istringstream& is);
+    void apply_idle(const std::function<void()>& mutate);
+    u64  perft(const Search::LimitsType&);
 
 #if !STOCKFISH
-	// 🌈 やねうら王独自拡張 🌈
+    // 🌈 やねうら王独自拡張 🌈
 
-	void isready();
+    void isready();
     void moves();
     void checks();
     void getoption(std::istringstream& is);
@@ -210,29 +204,29 @@ private:
     void unittest(std::istringstream& is);
 #endif
 
-	// 読み筋を出力するevent handler
-	// 📝 Engine class(およびその派生class)から、読み筋を出力したいタイミングで
-	//     updateContext経由で呼び出される。
-	// 🌈 on_update_info_string()はやねうら王独自拡張。
+    // 読み筋を出力するevent handler
+    // 📝 Engine class(およびその派生class)から、読み筋を出力したいタイミングで
+    //     updateContext経由で呼び出される。
+    // 🌈 on_update_string()はやねうら王独自拡張。
 
-	static void on_update_no_moves(const Engine::InfoShort& info);
+    static void on_update_no_moves(const Engine::InfoShort& info);
 #if STOCKFISH
-	static void on_update_full(const Engine::InfoFull& info, bool showWDL);
+    static void on_update_full(const Engine::InfoFull& info, bool showWDL);
 #else
     static void on_update_full(const Engine::InfoFull& info /*, bool showWDL*/);
 #endif
 
-	static void on_iter(const Engine::InfoIter& info);
-	static void on_bestmove(std::string_view bestmove, std::string_view ponder);
+    static void on_iter(const Engine::InfoIter& info);
+    static void on_bestmove(std::string_view bestmove, std::string_view ponder);
 #if !STOCKFISH
-	static void on_update_string(std::string_view info);
+    static void on_update_string(std::string_view info);
 #endif
 
     // すべての読み筋出力listenerを初期化する。
-	// 📝 set_engine()のタイミングでEngine側のset_on_XXXを呼び出して
-	//     上記のhandlerを登録してやる。
-	//     engine側は、読み筋の出力を抑制したい時やカスタマイズしたい時に
-	//     このlistenerを変更して対応する。
+    // 📝 USIEngineの構築時にEngine側のset_on_XXXを呼び出して
+    //     上記のhandlerを登録してやる。
+    //     engine側は、読み筋の出力を抑制したい時やカスタマイズしたい時に
+    //     このlistenerを変更して対応する。
     void init_search_update_listeners();
 
     // 致命的なエラーが出たときにその内容を出力してプログラムを終了する。
@@ -248,9 +242,6 @@ private:
 
 	// ファイルからUSIコマンドをコマンドキューに積む。
 	void enqueue_command_from_file(std::istringstream& is);
-
-	// option名とvalueを指定して、そのoption名があるなら、そのoptionの値を変更する。
-	void set_option_if_exists(const std::string& option_name, const std::string& option_value);
 
 	/*
 		📓 Stochastic Ponderの実装について
@@ -273,6 +264,8 @@ private:
 
     // 今回のponderで実際に1手戻した場合だけ、ponderhit時に元の局面へ戻す。
     bool stochastic_ponder_rewound = false;
+    // stop後に同じponderを再開する場合、巻き戻し済みの手順を区別する。
+    std::string stochastic_ponder_rewound_history;
 #endif
 };
 
@@ -283,13 +276,12 @@ private:
 // --------------------
 
 /*
-	📝 wasmではUSIEngine::loop()が即座にreturnするので、各エンジンのentry pointである
-	    engine_main()もすぐに抜ける。engine_main()はEngineとUSIEngineを
+	📝 wasmではUSIEngine::loop()が即座にreturnするので、起動処理もすぐに抜ける。起動処理はEngineとUSIEngineを
 	    std::unique_ptrのlocal変数として持っているため、そのまま抜けると両者が解体され、
 	    以後JS側からusi_command()を呼んでも実体が無い。
 	    (解体時にThread::~Thread()がjoinするため、メインスレッドが停止する危険もある。)
 
-	    そこでengine_main()の末尾でこの関数にmoveし、プロセス終了までインスタンスを保持する。
+	    そこでmain()からこの関数にmoveし、プロセス終了までインスタンスを保持する。
 */
 void wasm_keep_alive(std::unique_ptr<IEngine> engine, std::unique_ptr<USIEngine> usi);
 

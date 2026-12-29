@@ -42,21 +42,20 @@ enum GenType {
     CAPTURES_PRO_PLUS,      // CAPTURES     + 価値のかなりあると思われる成り(歩だけ)
     QUIETS_PRO_MINUS,       // QUIETS - 価値のかなりあると思われる成り(歩だけ)
 
-    CAPTURES_PRO_PLUS_ALL,  // CAPTURES_PRO_PLUS      + 歩の不成、大駒の不成で駒を取る手
-    QUIETS_PRO_MINUS_ALL,   // QUIETS_PRO_MINUS + 歩の不成、大駒の不成で駒を取らない手
+    CAPTURES_PRO_PLUS_ALL,  // 捕獲手すべて + 敵陣への歩の非捕獲移動(成り・不成)
+    QUIETS_PRO_MINUS_ALL,   // 非捕獲手すべてから、上記の敵陣への歩の移動を除いたもの
 
-    // note : 歩の不成で駒を取らない指し手は後者に含まれるべきだが、指し手生成の実装が難しくなるので前者に含めることにした。
-    //        オーダリング(movepicker)でなんとかするだろうからそこまで悪くはならないだろうし、普段は
-    //		  GenerateAllLegalMovesがオンにして動かさないから良しとする。
+    // 敵陣への歩の非捕獲の不成はCAPTURES_PRO_PLUS_ALL側に含む。
+    // 通常のCAPTURES_ALLは捕獲手だけなので、このPRO_PLUS系の分類とは区別する。
 
     // BonanzaではCAPTURESに銀以外の成りを含めていたが、Aperyでは歩の成り以外は含めない。
     // あまり変な成りまで入れるとオーダリングを阻害する。
     // 通常探索のMovePickerはCAPTURESとQUIETSを使い、捕獲の有無で生成を分ける。
 
-    // note : NON_CAPTURESとCAPTURESとの生成される指し手の集合は被覆していない。
-    // note : CAPTURES_PRO_PLUSとNON_CAPTURES_PRO_MINUSとの生成される指し手の集合も被覆していない。
-    // note : CAPTURES_PRO_PLUS_ALLとNON_CAPTURES_PRO_MINUS_ALLとの生成される指し手の集合も被覆していない。
-    // →　被覆させないことで、二段階に指し手生成を分解することが出来る。
+    // QUIETSとCAPTURESの指し手集合は重複しない。
+    // CAPTURES_PRO_PLUSとQUIETS_PRO_MINUS、
+    // CAPTURES_PRO_PLUS_ALLとQUIETS_PRO_MINUS_ALLも、それぞれ対となる集合は重複しない。
+    // この分類により、指し手を二段階に分けて生成できる。
 
     EVASIONS,  // 王手の回避(指し手生成元で王手されている局面であることがわかっているときはこちらを呼び出す)
     EVASIONS_ALL,  // EVASIONS + 歩の不成なども含む。
@@ -65,7 +64,7 @@ enum GenType {
     NON_EVASIONS_ALL,  // NON_EVASIONS + 歩の不成などを含む。
 
     // 王手の有無に応じた生成器を選び、Position::legal()で非合法手を除く。
-    LEGAL,      // 合法手すべて。ただし、2段目の歩・香の不成や角・飛の不成は生成しない。
+    LEGAL,      // 合法手。ただし、相手側の最奥から2・3段目の歩、2段目の香、角・飛の不成は省略する。
     LEGAL_ALL,  // 合法手すべて
 
     CHECKS,      // 王手となる指し手(歩の不成などは含まない)
@@ -93,17 +92,18 @@ enum GenType {
 
 struct ExtMove: public Move {
 
-	int value;  // 指し手オーダリング(並び替え)のときのスコア(符号つき32bit)
+    // 指し手オーダリング(並び替え)のときのスコア(符号つき32bit)
+    int value;
 
 #if STOCKFISH
     void operator=(Move m) { data = m.raw(); }
 #else
     // Move型から暗黙で代入できる。
-    // 💡 こうしておけば、MoveList* curに対して *cur++ = move; のように書ける。
-    void operator=(const Move m) { data = m.to_u32(); }
+    // 💡 こうしておけば、ExtMove* curに対して *cur++ = move; のように書ける。
+    void operator=(Move m) { data = m.to_u32(); }
 #endif
 
-	// 補足 : このクラスの変数をMove型にしたいときは、このクラスの変数を Move(m) のようにすれば良い。
+    // 補足 : このクラスの変数をMove型にしたいときは、このクラスの変数を Move(m) のようにすれば良い。
 
     // Inhibit unwanted implicit conversions to Move
     // with an ambiguity that yields to a compile error.
@@ -140,46 +140,38 @@ std::ostream& operator<<(std::ostream& os, ExtMove m);
 
 template<GenType T>
 struct MoveList {
-	/*
-		📓
-			 局面をコンストラクタの引数に渡して使う。
+    /*
+        📓
+             局面をコンストラクタの引数に渡して使う。
 
-			 すると指し手が生成され、lastが初期化されるので、
-			 このclassのbegin(),end()が正常な値を返すようになる。
-			 lastは内部のバッファを指しているので、このクラスのコピーは不可。
-    
-			 for(auto extmove : MoveList<LEGAL_ALL>(pos)) ...
-			 のような書き方ができる。
-	*/
+             すると指し手が生成され、lastが初期化されるので、
+             このclassのbegin(),end()が正常な値を返すようになる。
+             lastは内部のバッファを指している。コピー操作は禁止されていないが、
+             コピーするとlastが元のバッファを指すため、このクラスをコピーしてはならない。
+
+             for(auto move : MoveList<LEGAL_ALL>(pos)) ...
+             のような書き方ができる。
+    */
 
     explicit MoveList(const Position& pos) :
         last(generate<T>(pos, moveList)) {}
 
-	// 内部的に持っている指し手生成バッファの先頭
+    // 内部的に持っている指し手生成バッファの先頭
     const Move* begin() const { return moveList; }
 
-	// 生成された指し手の末尾のひとつ先
+    // 生成された指し手の末尾のひとつ先
     const Move* end() const { return last; }
 
-	// 生成された指し手の数
-    usize size() const { return last - moveList; }
+    // 生成された指し手の数
+    usize       size() const { return last - moveList; }
 
-	// 生成された指し手のなかに引数で指定された指し手が含まれているかの判定。
+    // 生成された指し手のなかに引数で指定された指し手が含まれているかの判定。
     // ⚠ ASSERTなどで用いる。遅いので通常探索等では用いないこと。
     bool        contains(Move move) const { return std::find(begin(), end(), move) != end(); }
 
-#if !STOCKFISH
-	// 🌈 i番目の要素を返す
-	// 📝 生成された合法手からランダムに選びたい時などに用いる。
-    const Move at(usize i) const {
-        ASSERT_LV3(i < size());
-        return begin()[i];
-    }
-#endif
-
    private:
     // moveList : 指し手生成バッファ。自前で持っている。
-	// last     : 生成された指し手の末尾の要素 + 1 を指すポインター。
+    // last     : 生成された指し手の末尾の要素 + 1 を指すポインター。
     Move moveList[MAX_MOVES], *last;
 };
 

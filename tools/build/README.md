@@ -5,11 +5,52 @@ Linux・Windows・Android・WebAssembly向けのビルド補助ツールです�
 ## 目次
 
 - [Linux・Windows](#ビルド)
+- [NNUE/SFNNの生成ツール](#nnuesfnnの生成ツール)
 - [PGO](#pgo)
 - [Android](#android)
 - [WebAssembly](#webassembly)
 
 ## ビルド
+
+### 実験用の両エンジン同時ビルド
+
+Linux の ONNX Runtime CPU 版を用意し、`source/` で次のように指定すると、固定した SFNN とふかうら王を同じ実行ファイルに組み込めます。`ORT_DIR` は ONNX Runtime の `include/` と `lib/` を含むディレクトリです。
+
+```sh
+make -C source -j8 normal COMPILER=clang++ TARGET_CPU=AVX2 \
+  YANEURAOU_EDITION=YANEURAOU_ENGINE_SFNN_halfka2_1024_7_64_k3k3z \
+  DUAL_ENGINE=1 \
+  EXTRA_CPPFLAGS="-I$ORT_DIR/include" \
+  EXTRA_LDFLAGS="-L$ORT_DIR/lib -Wl,-rpath,$ORT_DIR/lib"
+```
+
+通常の USI エントリーポイントはやねうら王です。同一プロセスで両方を起動する実験用のテストは、上記に `DUAL_ENGINE_SMOKE=1` と別の `OBJDIR`、`TARGET` を加えてビルドし、生成した実行ファイルに SFNN の評価関数ディレクトリと ONNX モデルファイルを順に渡します。このテストは同時探索、それぞれの停止・再開、片方の再初期化や破棄の間ももう片方が探索を続けられることを確認します。両者を操作する USI インターフェースはまだ実装していません。
+
+テストの末尾に `--pv-mate` を指定すると、ふかうら王の PV 詰み探索を有効にした同時実行も確認できます。
+`--reload-eval DIR` を指定すると、同じ SFNN 構成の別の評価関数へ切り替えて探索し、元に戻ることも確認します。ふかうら王が探索中の場合も切り替え、探索の継続を確認します。２つの評価関数は異なる内容である必要があります。
+さらに `--split-numa POLICY` を指定すると、読み替え時に２ノードの NUMA 設定も適用し、各ノードへのスレッド割り当てと評価関数の複製内容を確認します。CI では利用可能な CPU が２個以上ある場合、それぞれを別の論理ノードに割り当てます。
+
+Linux の ONNX Runtime CPU 用 CI では、この同時利用テストをビルドします。さらに一時コピーにダミー SFNN 評価関数とテスト用の定数推論を組み込み、同時探索と停止・破棄を実行します。評価関数ファイルが存在しない場合、途中で切れている場合、ヘッダーが異常な場合のエラー通知も検査します。実際の ONNX モデルを使った推論はこの CI テストの対象外です。
+
+MinGW-w64 による Windows x64 向けクロスビルドも、ONNX Runtime 1.12.1 の Windows 用インポートライブラリとヘッダーを使って CI で確認します。上記の `COMPILER` を `x86_64-w64-mingw32-g++-posix` に変え、`OS=Windows_NT` と Windows 用 `ORT_DIR` を指定します。実行時には対応する `onnxruntime.dll` も必要です。Windows 上での同時利用テストの実行は未確認です。
+
+CI では SFNN 2304 progress8 の通常探索もビルドし、ダミー評価関数での探索と `progress.bin` の欠落・途中切れ・非数値に対するエラー通知を確認します。
+
+ふかうら王は汎用スレッドプールを使用します。Wasmでのスレッド動作はテスト専用のダミー推論で確認しますが、実際のWasm向け推論バックエンドは用意していません。汎用プールを使用するエンジンからそのプールを取得するには `IEngine::get_generic_threads()` を使います。通常探索のプールは `get_threads()` で取得し、そのプールを持たないエンジンでは `nullptr` です。
+
+やねうら王詰将棋エンジン（`YANEURAOU_MATE_ENGINE`）はネイティブ版・Wasm 版ともに汎用プールを使用します。既定の探索は `GPSdfpn` の `AnyMate` です。[ソルバーと最短手順の設定](../../source/mate/gps_dfpn/README.md)を参照してください。
+
+詰将棋エンジン２個の独立性は、`YANEURAOU_EDITION=YANEURAOU_MATE_ENGINE` に `MATE_ENGINE_INSTANCE_SMOKE=1` と専用の `OBJDIR`・`TARGET` を指定してビルドし、生成した実行ファイルを起動して確認できます。
+
+ユーザーエンジンはネイティブと Wasm の両方で汎用プールを使います。Wasm では USI コマンドを専用スレッドで直列に処理し、プールの待機中もブラウザのイベント処理を継続します。`tools/tests/wasm/wasm_generic_user_smoke.js` は Wasm の実行ファイルを引数に受け、スレッド数の変更と探索を確認します。
+
+`Engine` の派生クラスは `resize_threads()` と `go()` を実装し、使用するプールの初期化と探索開始を行います。既定のダミー Worker は生成されません。停止・待機を含む構成と実装例は [エンジンとスレッドの構成](../../source/engine/README.md) を参照してください。
+
+NNUE/SFNNを持つエンジンでは `get_network()` が評価関数へのポインタを返します。NNUE/SFNNを所有しないエンジンでは `nullptr` です。
+
+詰将棋エンジンの Wasm 版ではユーザーエンジンと同様に USI コマンドを専用スレッドで処理します。`tools/tests/wasm/wasm_generic_mate_smoke.js` は詰将棋エンジンの探索、スレッド数変更、停止と再探索を確認します。
+
+`source/Makefile`はコンパイル・リンクのコマンドを出力ファイルの隣の`.cmd`ファイルへ記録します。コンパイラー・CPU・フラグを変えると、必要なオブジェクトを再コンパイルします。リンク設定だけの変更では再リンクし、同じ設定での再実行では既存の成果物を再利用します。`make clean`で記録も削除できます。
 
 各スクリプトに列挙されたエディション・コンパイラ・CPU・makeターゲットの組み合わせをビルドします。引数を省略すると多数の組み合わせが対象になるので、単一構成を作る場合は条件を指定してください。
 
@@ -53,6 +94,19 @@ bash tools/build/mingw_gcc.sh \
 ```powershell
 .\tools\build\msys2_build.ps1 -Edition YANEURAOU_ENGINE_NNUE -Compiler clang++ -Target normal -Cpu AVX2
 ```
+
+## NNUE/SFNNの生成ツール
+
+| ファイル | 役割 |
+| --- | --- |
+| [nnue_arch_gen.py](nnue_arch_gen.py) | アーキテクチャ名からC++ヘッダーを生成。既定の出力先は`source/nnue/architectures/`。Makefileからも呼び出す。 |
+| [nnue_dummy_gen.py](nnue_dummy_gen.py) | ビルド・動作検証用のダミー`nn.bin`を生成。`nnue_arch_gen.py --write-dummy-nn`からも呼び出せる。棋力評価用の学習済みモデルではない。 |
+
+```sh
+python3 tools/build/nnue_arch_gen.py NNUE_halfkp_512x2_16_32
+```
+
+アーキテクチャ名、出力先、ダミー生成の指定は[アーキテクチャのREADME](../../source/nnue/architectures/README.md#generated-headers)を参照してください。
 
 ## PGO
 
@@ -120,9 +174,9 @@ node tools/build/wasm_build.js halfkp.noeval
 node tools/build/wasm_docker_build.js halfkp.noeval
 ```
 
-パッケージ名は`halfkp`、`k-p`、`halfkp.noeval`、`halfkpe9.noeval`、`halfkpvm.noeval`、`k-p.noeval`、`material`、`material9`、`yaneuraou-mate`、`tanuki-mate`です。生成本体では引数なしで全構成、引数ありで指定名に一致した構成を生成します。
+パッケージ名は`halfkp`、`k-p`、`halfkp.noeval`、`halfkpe9.noeval`、`halfkpvm.noeval`、`k-p.noeval`、`material`、`material9`、`yaneuraou-mate`です。生成本体では引数なしで全構成、引数ありで指定名に一致した構成を生成します。
 
-`halfkp`と`k-p`は評価関数のC++データをダウンロードし、`source/eval/nnue/embedded_nnue.cpp`へ展開します。ダウンロード先は`.dl/`です。`noeval`は評価関数を埋め込まない構成です。
+`halfkp`と`k-p`は評価関数のC++データをダウンロードし、`source/nnue/embedded_nnue.cpp`へ展開します。ダウンロード先は`.dl/`です。`noeval`は評価関数を埋め込まない構成です。
 
 ## 関連資料
 

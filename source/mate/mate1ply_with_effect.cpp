@@ -9,6 +9,8 @@
 #include "../extra/long_effect.h"
 
 namespace YaneuraOu {
+
+using namespace Attacks;
 namespace {
 	using namespace Effect8; // Effect24のほうは必要に応じて書く。
 
@@ -98,7 +100,7 @@ namespace Mate
 {
 	// 超高速1手詰め判定、本体。
 	template <Color Us>
-	Move mate_1ply_imp(const Position& pos)
+	SYSV_ABI Move mate_1ply_imp(const Position& pos)
 	{
 		Square from, to;
 		auto them = ~Us;
@@ -166,7 +168,8 @@ namespace Mate
 		//     移動による詰み
 		// -----------------------
 
-		const auto& pinned = pos.pinned_pieces(pos.side_to_move());
+        const Color us = pos.side_to_move();
+        const Bitboard pinned = pos.blockers_for_king(us) & pos.pieces(us);
 
 		// 利きが2つ以上ある場所
 		Directions a8_effect_us_gt1 = pos.board_effect[Us].around8_greater_than_one(themKing); // 1)
@@ -179,7 +182,7 @@ namespace Mate
 		{
 			auto drop_target = knightEffect(them, themKing) & ~pos.pieces(Us);
 			while (drop_target) {
-				to = drop_target.pop();
+				to = drop_target.pop_lsb();
 				if (!pos.board_effect[them].effect(to))
 				{
 					// 桂馬を持っていて、8近傍にかかる長い利きを遮断していなくて
@@ -209,7 +212,7 @@ namespace Mate
 					// toに自駒がないことはdrop_targetを求めるときに保証している。敵駒はあって移動によって捕獲できるので問題ない。
 					auto froms = knightEffect(them, to) & pos.pieces(Us, KNIGHT);
 					while (froms) {
-						from = froms.pop();
+						from = froms.pop_lsb();
 						if (!(pinned & from))
 						{
 							auto cut_directions = pos.long_effect.le16[to].dirs[Us];
@@ -286,7 +289,7 @@ namespace Mate
 
 				// 成っていない駒でかつ、fromかtoが敵陣なら成りによる王手も調べないといけない。
 				static_assert(GOLD == 7, "GOLD must be 7.");
-				if ((type_of(pc) >= GOLD) || !((Bitboard(from) ^ Bitboard(to)) & enemy_field(Us)))
+				if ((type_of(pc) >= GOLD) || !((square_bb(from) ^ square_bb(to)) & enemy_field(Us)))
 					goto NonProCheck2; // 15)
 
 				auto pro_pc = (Piece)(pc + PIECE_PROMOTE);
@@ -304,7 +307,7 @@ namespace Mate
 					goto NextCandidate; // このとき成ったところでback attackで取られてしまうので次の候補を調べよう。
 
 				  // themKingから見て移動元から消失する利き
-				auto dec_effect = effects_from(pc, from, pos.pieces());
+				auto dec_effect = attacks_bb(pc, from, pos.pieces());
 				// ここの利きがマイナス1
 				auto dec_around8 = around8(dec_effect, themKing);
 
@@ -372,7 +375,7 @@ namespace Mate
 		if (directions_of(from, to) & pos.long_effect.le16[from].dirs[~Us])
 			goto NextCandidate;
 
-		auto dec_effect = effects_from(pc, from, pos.pieces());
+		auto dec_effect = attacks_bb(pc, from, pos.pieces());
 		auto dec_around8 = around8(dec_effect, themKing);
 		auto cut_dirs = cutoff_directions(to_direct, pos.long_effect.directions_of(Us, to) & ~LongEffect::long_effect_of(pc));
 		auto dec = (dec_around8 | cut_dirs) & effect_us_not & a8_board_mask & a8_them_movable & ~to_directions(to_direct);
@@ -418,7 +421,7 @@ NextCandidate:;
 			froms = pos.attackers_to(Us, to);
 			while (froms)
 			{
-				from = froms.pop();
+				from = froms.pop_lsb();
 				Move m = is_mated_by_from_to(from, to, to_direct);
 				if (m != Move::none())
 					return m;
@@ -453,11 +456,11 @@ NextCandidate:;
 			auto pc = pos.piece_on(from);
 
 			// 利きがあってかつ敵玉の8近傍で自駒がない場所
-			auto target = effects_from(pc, from, pos.pieces()) & kingEffect(themKing) & ~pos.pieces(Us);
+			auto target = attacks_bb(pc, from, pos.pieces()) & kingEffect(themKing) & ~pos.pieces(Us);
 
 			while (target)
 			{
-				auto to = target.pop();
+				auto to = target.pop_lsb();
 
 				// b) この移動の方向にこの升での長い利きがなければ移動後、toの升に利きが2つにならないのでNG
 				if (!(directions_of(from, to) & pos.long_effect.directions_of(Us, from)))

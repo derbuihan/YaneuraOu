@@ -20,12 +20,10 @@ namespace Mate {
 	{
 		// OR節点
 
-		StateInfo si;
-		StateInfo si2;
 
 		for (const auto& m : MovePicker<true, INCHECK , GEN_ALL , false /* no ordering */>(pos))
 		{
-			pos.do_move(m, si, true);
+			pos.do_move(m, true);
 
 			// and node
 
@@ -33,7 +31,7 @@ namespace Mate {
 			bool found_mate = false;
 
 			// 詰み探索開始局面までの手数で千日手を調べる。
-			auto rep = mate_repetition(pos, pos.game_ply() - root_game_ply , MAX_REPETITION_PLY , false/* and_node*/);
+			auto rep = mate_repetition(pos, pos.game_ply() - root_game_ply , MATE_REPETITION_PLY , false/* and_node*/);
 
 			switch(rep)
 			{
@@ -63,7 +61,7 @@ namespace Mate {
 						if (pos.gives_check(m2))
 							goto NEXT_CHECK;
 
-						pos.do_move(m2, si2, /* givesCheck */false);
+						pos.do_move(m2, /* givesCheck */false);
 
 						// mate_1ply()は王手がかかっている時に呼べないが、
 						// この局面は王手はかかっていないから問題ない。
@@ -98,6 +96,10 @@ namespace Mate {
 	template <bool INCHECK , bool GEN_ALL>
 	Move MateSolver::mate_odd_ply(Position& pos, const int ply)
 	{
+#if defined(YANEURAOU_MATE_ENGINE)
+        if (usize(ply) + 2 > pos.remaining_state_capacity())
+            return Move::none();
+#endif
 		// 手数制限オーバーか？
 		if (max_game_ply && max_game_ply < pos.game_ply())
 			// 次の1手が指せない以上、これは不詰
@@ -108,7 +110,7 @@ namespace Mate {
 		else if (ply == 1)
 			// 王手がかかっていないなら1手詰めを呼び出せるが、王手がかかっているなら1手詰めを呼べないので
 			// evasionのなかから詰む指し手を探す必要がある。レアケースなので、ここでは不詰み扱いをしておく。
-			return !pos.in_check() ? mate_1ply(pos) : Move::none();
+			return !pos.checkers() ? mate_1ply(pos) : Move::none();
 
 		// OR接点なので一つでも詰みを見つけたらそれで良し。
 
@@ -119,9 +121,8 @@ namespace Mate {
 			// これが合法手であることは、MovePickerのほうで保証されている。
 			auto m = Move(ml);
 
-			StateInfo state;
 			// これが王手であることはわかっているので第3引数はtrueで固定しておく。
-			pos.do_move(m, state, true);
+			pos.do_move(m, true);
 
 			// and node
 
@@ -129,7 +130,7 @@ namespace Mate {
 			bool found_mate = false;
 
 			// 詰み探索開始局面までの手数で千日手を調べる。
-			auto rep = mate_repetition(pos, pos.game_ply() - root_game_ply , MAX_REPETITION_PLY , false/* and_node*/);
+			auto rep = mate_repetition(pos, pos.game_ply() - root_game_ply , MATE_REPETITION_PLY , false/* and_node*/);
 
 			switch (rep)
 			{
@@ -191,8 +192,8 @@ namespace Mate {
 			const bool givesCheck = pos.gives_check(m);
 
 			// 1手動かす
-			StateInfo state;
-			pos.do_move(m, state, givesCheck);
+
+			pos.do_move(m, givesCheck);
 
 			// or node
 
@@ -201,7 +202,7 @@ namespace Mate {
 			bool found_escape = false;
 
 			// 詰み探索開始局面までの手数で千日手を調べる。
-			auto rep = mate_repetition(pos, pos.game_ply() - root_game_ply , MAX_REPETITION_PLY , true/* or_node*/);
+			auto rep = mate_repetition(pos, pos.game_ply() - root_game_ply , MATE_REPETITION_PLY , true/* or_node*/);
 
 			switch (rep)
 			{
@@ -262,8 +263,8 @@ namespace Mate {
 		root_game_ply = pos.game_ply();
 
 		// 2×2の四通りのtemplateを呼び分ける。
-		return GEN_ALL ? (pos.in_check() ? mate_odd_ply<true,true >(pos, depth) : mate_odd_ply<false,true >(pos, depth))
-		               : (pos.in_check() ? mate_odd_ply<true,false>(pos, depth) : mate_odd_ply<false,false>(pos, depth));
+		return GEN_ALL ? (pos.checkers() ? mate_odd_ply<true,true >(pos, depth) : mate_odd_ply<false,true >(pos, depth))
+		               : (pos.checkers() ? mate_odd_ply<true,false>(pos, depth) : mate_odd_ply<false,false>(pos, depth));
 	}
 
 

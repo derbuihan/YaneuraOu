@@ -2,45 +2,102 @@
 #define EVALUATE_H_INCLUDED
 
 #include "config.h"
+#include <string>
+
 #include "types.h"
-
-#include <functional>
-
-// -------------------------------------
-//   評価関数に対応するheaderの読み込み
-// -------------------------------------
-
-#if defined(EVAL_KPPT) || defined(EVAL_KPP_KKPT)
-#include "eval/evalsum.h"
-#endif
 
 // -------------------------------------
 //             評価関数
 // -------------------------------------
 
 namespace YaneuraOu {
-struct StateInfo;
-#if defined(EVAL_SFNN) && defined(ENABLE_NUMA_NETWORK_REPLICATION)
-class NumaReplicatedAccessToken;
+
+#if !STOCKFISH
+class OptionsMap;
 #endif
+class Position;
+#if !STOCKFISH
+template<typename T> class LazyNumaReplicatedSystemWide;
+
+#if defined(USE_BONA_PIECE)
+// Bonanza系評価関数の特徴量番号。AVX2での利用とオーバーフロー防止のため32bitにする。
+namespace Eval { enum BonaPiece : i32; }
+ENABLE_FULL_OPERATORS_ON(Eval::BonaPiece)
+#endif
+#endif // !STOCKFISH
 
 namespace Eval {
+
+#if STOCKFISH
+// The default net name MUST follow the format nn-[SHA256 first 12 digits].nnue
+// for the build process (profile-build and fishtest) to work. Do not change the
+// name of the macro or the location where this macro is defined, as it is used
+// in the Makefile/Fishtest.
+// ビルドとfishtestのため、既定名はnn-[SHA256の先頭12桁].nnueの形式にする。
+// Makefileとfishtestが参照するため、マクロ名と定義位置を変更しない。
+#define EvalFileDefaultName "nn-36f9fbc7c134.nnue"
+
+namespace NNUE {
+class Network;
+struct AccumulatorCaches;
+class AccumulatorStack;
+}
+
+std::string trace(Position& pos, const Eval::NNUE::Network& network);
+
+Value evaluate(const NNUE::Network&           network,
+               const Position&                pos,
+               Eval::NNUE::AccumulatorStack&  accumulators,
+               Eval::NNUE::AccumulatorCaches& caches);
+#else
+#if defined(EVAL_NNUE) || defined(EVAL_SFNN)
+// Shogi models use fixed filenames instead of Stockfish's hash-based default name.
+// Stockfishのハッシュ付きファイル名とは異なり、将棋用評価関数は固定名を使う。
+// The embedding macro requires a string literal; share the name with loading and options.
+// 埋め込みには文字列リテラルが必要。同じ既定名を外部読み込み・オプション・ヘルプでも使う。
+#define EvalFileDefaultName "nn.bin"
+
+namespace NNUE {
+struct Network;
+class AccumulatorCaches;
+class AccumulatorStack;
+struct Dirties;
+}
+#endif // defined(EVAL_NNUE) || defined(EVAL_SFNN)
+
+#if !defined(EVAL_SFNN) && !defined(EVAL_NNUE) && !defined(EVAL_KPPT) && !defined(EVAL_KPP_KKPT)
+    // 差分評価を使わない構成でも、探索から同じ形でpush()/do_move()を呼べるようにする。
+    // 駒の差分は保持せず、Positionもこの型に対して差分を書き込まない。
+    struct EmptyDirties {};
+#endif
+
+#if defined(EVAL_KPPT) || defined(EVAL_KPP_KKPT)
+    namespace Classic { class AccumulatorStack; }
+    Value evaluate(const Position& pos, Classic::AccumulatorStack& stack);
+    void evaluate_with_no_return(const Position& pos, Classic::AccumulatorStack& stack);
+#endif
+
+#if defined(EVAL_NNUE) || defined(EVAL_SFNN)
+    using NetworkStorage = LazyNumaReplicatedSystemWide<NNUE::Network>;
+#else
+    // 実体は探索・Engine側の共通入口nnue/network.hで定義する。
+    class NetworkStorage;
+#endif // defined(EVAL_NNUE) || defined(EVAL_SFNN)
 
 #if defined(USE_CLASSIC_EVAL) || defined(EVAL_SFNN)
 	// 評価関数の初期化。これは起動直後に1度だけ呼び出される。
 	// 💡 引数で受け取ったoptionsを用いて、
 	//     評価関数に必要なエンジンオプションを追加することができる。
-	void add_options(OptionsMap& options, ThreadPool& threads);
+#if defined(USE_CLASSIC_EVAL) && !defined(EVAL_NNUE)
+	void add_options(OptionsMap& options);
 
-	// 駒割り以外の全計算して、その合計を返す。Position::set()で一度だけ呼び出される。
-	// あるいは差分計算が不可能なときに呼び出される。
+	// 駒割りを含む評価値を全計算し、手番側から見た値を返す。
+	// 探索外の評価や検証用の再計算に用いる。差分計算不能時は内部の全計算処理も使う。
 	Value compute_eval(const Position& pos);
 
-#if defined(USE_CLASSIC_EVAL)
-	// 評価関数本体
-	// このあとのdo_move()のあとのevaluate()で差分計算ができるように、
-	// 現在の前局面から差分計算ができるときだけ計算しておく。
-	// 評価値自体は返さない。
+	// 後続の差分計算に備え、必要なら現在局面の評価を準備する。評価値自体は返さない。
+	// KPPT/KPP_KKPTでは未計算ならevaluate()を呼び、差分計算できなければ全計算する。
+	// USE_EVAL_MAKE_LIST_FUNCTIONによる実験用構成では、この準備を省略する。
 	// 備考) 差分計算型の評価関数ではないときは、この関数は何もしなくて良い。
 	void evaluate_with_no_return(const Position& pos);
 #endif
@@ -52,17 +109,23 @@ namespace Eval {
 	// 時間のかかる評価関数の初期化処理はここに書くこと。
 	// これは、"isready"コマンドの応答時に(毎回)呼び出される。
 	// ⚠ EvalDir(評価関数フォルダ)が変更になったあと、isreadyが再度送られてきたら読みなおす処理は自分で書くこと。
-	void load_eval();
-
-	// 評価関数本体
-	Value evaluate(const Position& pos);
-#if defined(EVAL_SFNN)
-    namespace NNUE { class AccumulatorStack; }
-    Value evaluate(const Position& pos, NNUE::AccumulatorStack& stack);
-#if defined(ENABLE_NUMA_NETWORK_REPLICATION)
-    Value evaluate(const Position& pos, NNUE::AccumulatorStack& stack, NumaReplicatedAccessToken token);
+#if defined(EVAL_NNUE) || defined(EVAL_SFNN)
+    void load_eval(LazyNumaReplicatedSystemWide<NNUE::Network>& network,
+                   const OptionsMap& options);
+    Value evaluate(const NNUE::Network& network, const Position& pos);
+    Value evaluate(const NNUE::Network& network, const Position& pos,
+                   NNUE::AccumulatorStack& stack, NNUE::AccumulatorCaches& refreshTable);
+#if defined(EVAL_NNUE)
+    void evaluate_with_no_return(const NNUE::Network& network, const Position& pos,
+                                 NNUE::AccumulatorStack& stack, NNUE::AccumulatorCaches& refreshTable);
 #endif
-#endif
+#else
+    void load_eval();
+    // 評価関数本体
+    Value evaluate(const Position& pos);
+    namespace NNUE { struct Network; }
+    inline Value evaluate(const NNUE::Network&, const Position& pos) { return evaluate(pos); }
+#endif // defined(EVAL_NNUE) || defined(EVAL_SFNN)
 
 #if defined(EVAL_KPPT) || defined(EVAL_KPP_KKPT)
 	// 評価関数パラメーターのチェックサムを返す。
@@ -75,11 +138,12 @@ namespace Eval {
 	static void print_softname([[maybe_unused]] u64 check_sum) {}
 #endif
 
-#endif // defined(USE_CLASSIC_EVAL)
+#endif // defined(USE_CLASSIC_EVAL) || defined(EVAL_SFNN)
 
     // 駒割りを計算する。
 	// 💡 この関数は、classic evalでなくとも用いることがある。(例えば、dfpnのMovePickerでmaterialに従ってorderingする場合など)
-	// 📝 Position::set()から呼び出されて、以降do_move()では差分計算されるのでこの関数は呼び出されない。
+	// 詰み探索のMovePickerや検証処理などで用いる。
+	// USE_MATERIAL_VALUE有効時はPosition::set()で初期化し、do_move()で差分更新する。
     Value material(const Position& pos);
 
 	// Apery(WCSC26)の駒割り
@@ -110,23 +174,17 @@ namespace Eval {
 
 	// 駒の交換値(＝捕獲したときの価値の上昇値)
 	// 例)「と」を取ったとき、評価値の変動量は手駒歩+盤面の「と」。
-	// MovePickerとSEEの計算で用いる。
+	// USE_MATERIAL_VALUE有効時の、捕獲による駒割り差分の更新に用いる。
 	// ⚠  後手の駒に対してもプラスの値が返る。
 	extern int CapturePieceValue[PIECE_NB];
 
-	// 駒を成ったときの成る前との価値の差。SEEで用いる。
+	// 駒を成ったときの成る前との価値の差。駒割り差分の更新に用いる。
 	// 駒の成ったものと成っていないものとの価値の差
 	// 💡　PAWNでもPRO_PAWNでも　と金 - 歩 の価値が返る。
 	// ⚠  後手の駒に対してもプラスの値が返る。
 	extern int ProDiffPieceValue[PIECE_NB];
 
-	// 指し手moveによってtoの地点の駒が捕獲できることがわかっている時の、駒を捕獲する価値
-	// moveが成りの指し手である場合、その価値も上乗せして計算する。
-	// ※　move.to_sq()に駒がない場合もこの関数の呼び出しは合法。(VALUE_NONEが返る)
-	// ⚠  後手の駒に対してもプラスの値が返る。
-	Value CapturePieceValuePlusPromote(const Position& pos, Move move);
-
-#if defined(USE_EVAL_LIST)
+#if defined(USE_BONA_PIECE)
 
 	// --- 評価関数で使う定数 KPP(玉と任意2駒)のPに相当するenum
 
@@ -219,7 +277,7 @@ namespace Eval {
 		// fe_end がKPP配列などのPの値の終端と考えられる。
 		// 例) kpp[SQ_NB][fe_end][fe_end];
 
-		// 王も一意な駒番号を付与。これは2駒関係をするときに王に一意な番号が必要なための拡張
+		// 玉についても、駒種・升に対応する入力番号を定義する。
 		f_king = fe_end,
 		e_king = f_king + SQ_NB,
 		fe_end2 = e_king + SQ_NB, // 玉も含めた末尾の番号。
@@ -264,145 +322,49 @@ namespace Eval {
 	// KPPの手駒テーブル
 	extern ExtBonaPiece kpp_hand_index[COLOR_NB][KING];
 
-	// 評価関数で用いる駒リスト。どの駒(PieceNumber)がどこにあるのか(BonaPiece)を保持している構造体
-	struct EvalList
-	{
-		// 評価関数(FV38型)で用いる駒番号のリスト
-		BonaPiece* piece_list_fb() const { return const_cast<BonaPiece*>(pieceListFb); }
-		BonaPiece* piece_list_fw() const { return const_cast<BonaPiece*>(pieceListFw); }
+    // 入力番号は従来のnn.bin / KPPTと互換。配列は評価時だけ生成し、Positionには保持しない。
+    struct BonaPieceList {
+        alignas(32) BonaPiece pieces[COLOR_NB][PIECE_NUMBER_NB];
+        static constexpr int length() { return PIECE_NUMBER_KING; }
+    };
 
-		// 指定されたpiece_noの駒をExtBonaPiece型に変換して返す。
-		ExtBonaPiece bona_piece(PieceNumber piece_no) const
-		{
-			ExtBonaPiece bp;
-			bp.fb = pieceListFb[piece_no];
-			bp.fw = pieceListFw[piece_no];
-			return bp;
-		}
+    void collect_bona_pieces(const Position& pos, Color perspective, BonaPiece* pieces);
+    BonaPieceList collect_bona_pieces(const Position& pos);
 
-		// 盤上のsqの升にpiece_noのpcの駒を配置する
-		void put_piece(PieceNumber piece_no, Square sq, Piece pc) {
-			set_piece_on_board(piece_no, BonaPiece(kpp_board_index[pc].fb + sq), BonaPiece(kpp_board_index[pc].fw + Inv(sq)),sq);
-		}
+    inline ExtBonaPiece board_bona_piece(Piece pc, Square s) {
+        return {BonaPiece(kpp_board_index[pc].fb + s),
+                BonaPiece(kpp_board_index[pc].fw + Inv(s))};
+    }
 
-		// c側の手駒ptのi+1枚目の駒のPieceNumberを設定する。(1枚目の駒のPieceNumberを設定したいならi==0にして呼び出すの意味)
-		void put_piece(PieceNumber piece_no, Color c, PieceType pt, int i) {
-			set_piece_on_hand(piece_no, BonaPiece(kpp_hand_index[c][pt].fb + i), BonaPiece(kpp_hand_index[c][pt].fw + i));
-		}
+    inline ExtBonaPiece hand_bona_piece(Color c, PieceType pt, int slot) {
+        return {BonaPiece(kpp_hand_index[c][pt].fb + slot),
+                BonaPiece(kpp_hand_index[c][pt].fw + slot)};
+    }
 
-		// あるBonaPieceに対応するPieceNumberを返す。
-		PieceNumber piece_no_of_hand(BonaPiece bp) const { return piece_no_list_hand[bp]; }
-		// 盤上のある升sqに対応するPieceNumberを返す。
-		PieceNumber piece_no_of_board(Square sq) const { return piece_no_list_board[sq]; }
+    // 着手が変える盤面・手駒だけを記録する。特徴量番号への変換は評価側で行う。
+    // handSlotは、打つ手駒または捕獲で追加する手駒の0始まりの位置。
+    struct DirtyPiece {
+        Piece pc = NO_PIECE;     // 移動前の駒。駒打ちの場合は打つ駒。
+        Piece after = NO_PIECE;  // 移動後の駒。成る手では成りを反映する。
+        Piece captured = NO_PIECE;
+        Square from = SQ_NONE;
+        Square to = SQ_NONE;
+        int handSlot = 0;
 
-		// pieceListを初期化する。
-		// 駒落ちに対応させる時のために、未使用の駒の値はBONA_PIECE_ZEROにしておく。
-		// 通常の評価関数を駒落ちの評価関数として流用できる。
-		// piece_no_listのほうはデバッグが捗るようにPIECE_NUMBER_NBで初期化。
-		void clear()
-		{
-
-			for (auto& p : pieceListFb)
-				p = BONA_PIECE_ZERO;
-
-			for (auto& p : pieceListFw)
-				p = BONA_PIECE_ZERO;
-
-			for (auto& v : piece_no_list_hand)
-				v = PIECE_NUMBER_NB;
-
-			for (auto& v : piece_no_list_board)
-				v = PIECE_NUMBER_NB;
-		}
-
-		// 内部で保持しているpieceListFb[]が正しいBonaPieceであるかを検査する。
-		// 注 : デバッグ用。遅い。
-		bool is_valid(const Position& pos);
-
-
-	protected:
-
-		// 盤上sqにあるpiece_noの駒のBonaPieceがfb,fwであることを設定する。
-		inline void set_piece_on_board(PieceNumber piece_no, BonaPiece fb , BonaPiece fw, Square sq)
-		{
-			ASSERT_LV3(is_ok(piece_no));
-			pieceListFb[piece_no] = fb;
-			pieceListFw[piece_no] = fw;
-			piece_no_list_board[sq] = piece_no;
-		}
-
-		// 手駒であるpiece_noの駒のBonaPieceがfb,fwであることを設定する。
-		inline void set_piece_on_hand(PieceNumber piece_no, BonaPiece fb, BonaPiece fw)
-		{
-			ASSERT_LV3(is_ok(piece_no));
-			pieceListFb[piece_no] = fb;
-			pieceListFw[piece_no] = fw;
-			piece_no_list_hand[fb] = piece_no;
-		}
-
-		// 駒リスト。駒番号(PieceNumber)いくつの駒がどこにあるのか(BonaPiece)を示す。FV38などで用いる。
-
-		// 駒リストの長さ
-		// 38固定
-	public:
-		int length() const { return PIECE_NUMBER_KING; }
-
-		// VPGATHERDDを使う都合、4の倍数でなければならない。
-		// また、KPPT型評価関数などは、39,40番目の要素がゼロであることを前提とした
-		// アクセスをしている箇所があるので注意すること。
-		static const int MAX_LENGTH = 40;
-
-	private:
-
-	#if defined(USE_AVX2)
-		// AVX2を用いたKPPT評価関数は高速化できるので特別扱い。
-		// Skylake以降でないとほぼ効果がないが…。
-
-		// AVX2の命令でアクセスするのでalignas(32)が必要。
-		alignas(32) BonaPiece pieceListFb[MAX_LENGTH];
-		alignas(32) BonaPiece pieceListFw[MAX_LENGTH];
-
-	#else
-
-		BonaPiece pieceListFb[MAX_LENGTH];
-		BonaPiece pieceListFw[MAX_LENGTH];
-
-	#endif
-
-		// 手駒である、任意のBonaPieceに対して、その駒番号(PieceNumber)を保持している配列
-		PieceNumber piece_no_list_hand[fe_hand_end];
-
-		// 盤上の駒に対して、その駒番号(PieceNumber)を保持している配列
-		// 玉がSQ_NBに移動しているとき用に+1まで保持しておくが、
-		// SQ_NBの玉を移動させないので、この値を使うことはないはず。
-		PieceNumber piece_no_list_board[SQ_NB_PLUS1];
-
-	};
-
-	// --- 局面の評価値の差分更新用
-	// 局面の評価値を差分更新するために、移動した駒を管理する必要がある。
-	// この移動した駒のことをDirtyPieceと呼ぶ。
-	// 1) FV38方式だと、DirtyPieceはたかだか2個。
-	// 2) FV_VAR方式だと、DirtyPieceは可変。
-	//       →　こっちは廃止した。
-
-	// 評価値の差分計算の管理用
-	// 前の局面から移動した駒番号を管理するための構造体
-	// 動く駒は、最大で2個。
-	struct DirtyPiece
-	{
-		// その駒番号の駒が何から何に変わったのか
-		Eval::ChangedBonaPiece changed_piece[2];
-
-		// dirtyになった駒番号
-		PieceNumber pieceNo[2];
-
-		// dirtyになった個数。
-		// null moveだと0ということもありうる。
-		// 動く駒と取られる駒とで最大で2つ。
-		int dirty_num;
-	};
-#endif // defined(USE_EVAL_LIST)
+        int count() const { return pc == NO_PIECE ? 0 : captured == NO_PIECE ? 1 : 2; }
+        bool king_moved() const { return type_of(pc) == KING; }
+        bool is_king(int i) const { return i == 0 && king_moved(); }
+        ChangedBonaPiece change(int i) const {
+            if (i == 0)
+                return {from == SQ_NONE ? hand_bona_piece(color_of(pc), raw_type_of(pc), handSlot)
+                                        : board_bona_piece(pc, from),
+                        board_bona_piece(after, to)};
+            return {board_bona_piece(captured, to),
+                    hand_bona_piece(color_of(pc), raw_type_of(captured), handSlot)};
+        }
+    };
+#endif // defined(USE_BONA_PIECE)
+#endif // STOCKFISH
 
 
 

@@ -58,29 +58,35 @@ const std::vector<std::string> Defaults = {
   "1r6/1P4bk/3qr1p1/N6p/3pp2P/6R1/3Q1PP1/1R4K1 w - - 1 42",
 
   // Positions with high numbers of changed threats
+  // 利きの変化が多い局面。
   "k7/2n1n3/1nbNbn2/2NbRBn1/1nbRQR2/2NBRBN1/3N1N2/7K w - - 0 1",
   "K7/8/8/BNQNQNB1/N5N1/R1Q1q2r/n5n1/bnqnqnbk w - - 0 1",
 
   // 5-man positions
+  // 盤上に5駒ある局面。
   "8/8/8/8/5kp1/P7/8/1K1N4 w - - 0 1",     // Kc2 - mate
   "8/8/8/5N2/8/p7/8/2NK3k w - - 0 1",      // Na2 - mate
   "8/3k4/8/8/8/4B3/4KB2/2B5 w - - 0 1",    // draw
 
   // 6-man positions
+  // 盤上に6駒ある局面。
   "8/8/1P6/5pr1/8/4R3/7k/2K5 w - - 0 1",   // Re5 - mate
   "8/2p4P/8/kr6/6R1/8/8/1K6 w - - 0 1",    // Ka2 - mate
   "8/8/3P3k/8/1p6/8/1P6/1K3n2 b - - 0 1",  // Nd2 - draw
 
   // 7-man positions
+  // 盤上に7駒ある局面。
   "8/R7/2q5/8/6k1/8/1P5p/K6R w - - 0 124", // Draw
 
   // Mate and stalemate positions
+  // 詰みとステイルメイトの局面。
   "6k1/3b3r/1p1p4/p1n2p2/1PPNpP1q/P3Q1p1/1R1RB1P1/5K2 b - - 0 1",
   "r2r1n2/pp2bk2/2p1p2p/3q4/3PN1QP/2P3R1/P4PP1/5RK1 w - - 0 1",
   "8/8/8/8/8/6k1/6p1/6K1 w - -",
   "7k/7P/6K1/8/3B4/8/8/8 b - -",
 
   // Chess 960
+  // チェス960の局面。
   "setoption name UCI_Chess960 value true",
   "bbqnnrkr/pppppppp/8/8/8/8/PPPPPPPP/BBQNNRKR w HFhf - 0 1 moves g2g3 d7d5 d2d4 c8h3 c1g5 e8d6 g5e7 f7f6",
   "nqbnrkrb/pppppppp/8/8/8/8/PPPPPPPP/NQBNRKRB w KQkq - 0 1",
@@ -92,6 +98,7 @@ const std::vector<std::string> Defaults = {
 // human-randomly picked 5 games with <60 moves from
 // https://tests.stockfishchess.org/tests/view/665c71f9fd45fb0f907c21e0
 // only moves for one side
+// 上記のテストから60手未満の5対局を人手で適当に選び、片側の手番の局面のみを使う。
 const std::vector<std::vector<std::string>> BenchmarkPositions = {
     {
         "rnbq1k1r/ppp1bppp/4pn2/8/2B5/2NP1N2/PPP2PPP/R1BQR1K1 b - - 2 8",
@@ -399,22 +406,20 @@ namespace YaneuraOu::Benchmark {
 // where to look for positions in FEN format, and the type of the limit:
 // depth, perft, nodes and movetime (in milliseconds). Examples:
 //
-#if STOCKFISH
 // bench                            : search default positions up to depth 13
 // bench 64 1 15                    : search default positions up to depth 15 (TT = 64MB)
-#else
-// bench                            : search each default position for 15 seconds (TT = 1024MB)
-// bench 64 1 15 default depth      : search default positions up to depth 15 (TT = 64MB)
-#endif
 // bench 64 1 100000 default nodes  : search default positions for 100K nodes each
 // bench 64 4 5000 current movetime : search current position with 4 threads for 5 sec
 // bench 16 1 5 blah perft          : run a perft 5 on positions in file "blah"
 
-// benchで実行するUCIコマンドのリストを構築します。
-// 引数は以下の5つです：TTサイズ（MB単位）、使用するサーチスレッド数、
-// 各局面に費やす制限値、FEN形式の局面を読み込むファイル名、
-// そして制限の種類（depth、perft、nodes、movetime（ミリ秒））。
-// 使用例：
+// Stockfishのbenchは、実行するUCIコマンドのリストを構築する。
+// 引数はTTサイズ（MB）、探索スレッド数、各局面の制限値、FEN形式の局面ファイル名、
+// 制限の種類（depth、perft、nodes、movetime（ミリ秒））の5つ。
+// 上のStockfishの使用例では、benchは深さ13まで、bench 64 1 15は深さ15まで探索する。
+// やねうら王ではUSI形式のコマンドと内部用の"ucinewgame"を構築し、
+// 局面ファイルをSFEN形式で読み込む。
+// また、既定の探索制限も異なる。
+// やねうら王での使用例：
 // bench                            : 各デフォルト局面を15秒ずつ探索（TT=1024MB）
 // bench 64 1 15 default depth      : デフォルトの局面を深さ15まで探索（TT=64MB）
 // bench 64 1 100000 default nodes  : デフォルトの局面を各局面100,000ノードで探索
@@ -431,75 +436,75 @@ namespace YaneuraOu::Benchmark {
 */
 
 std::vector<std::string> setup_bench(const std::string& currentFen, std::istream& is) {
-	std::vector<std::string> fens, list;
-	std::string              go, token;
+    std::vector<std::string> fens, list;
+    std::string              go, token;
 
 #if STOCKFISH
-	// Assign default values to missing arguments
-	// 省略された引数には既定値を設定する。
-	std::string ttSize    = (is >> token) ? token : "16";
-	std::string threads   = (is >> token) ? token : "1";
-	std::string limit     = (is >> token) ? token : "13";
-	std::string fenFile   = (is >> token) ? token : "default";
-	std::string limitType = (is >> token) ? token : "depth";
+    // Assign default values to missing arguments
+    // 省略された引数には既定値を設定する。
+    std::string ttSize    = (is >> token) ? token : "16";
+    std::string threads   = (is >> token) ? token : "1";
+    std::string limit     = (is >> token) ? token : "13";
+    std::string fenFile   = (is >> token) ? token : "default";
+    std::string limitType = (is >> token) ? token : "depth";
 #else
-	// 🌈 やねうら王では、デフォルトで1分間(時間固定)のbenchにしておく。
+    // やねうら王では、既定で各局面を15秒ずつ探索する。
 
-	std::string ttSize    = (is >> token) ? token : "1024";
+    std::string ttSize    = (is >> token) ? token : "1024";
     std::string threads   = (is >> token) ? token : "1";
     std::string limit     = (is >> token) ? token : "15000";
     std::string fenFile   = (is >> token) ? token : "default";
     std::string limitType = (is >> token) ? token : "movetime";
 #endif
 
-	go = limitType == "eval" ? "eval" : "go " + limitType + " " + limit;
+    go = limitType == "eval" ? "eval" : "go " + limitType + " " + limit;
 
-	if (fenFile == "default")
-		fens = Defaults;
+    if (fenFile == "default")
+        fens = Defaults;
 
-	else if (fenFile == "current")
-		fens.push_back(currentFen);
+    else if (fenFile == "current")
+        fens.push_back(currentFen);
 
-	else
-	{
-		std::string   fen;
-		std::ifstream file(fenFile);
+    else
+    {
+        std::string   fen;
+        std::ifstream file(fenFile);
 
-		if (!file.is_open())
-		{
-			std::cerr << "Unable to open file " << fenFile << std::endl;
-			exit(EXIT_FAILURE);
-		}
+        if (!file.is_open())
+        {
+            std::cerr << "Unable to open file " << fenFile << std::endl;
+            exit(EXIT_FAILURE);
+        }
 
-		while (getline(file, fen))
-			if (!fen.empty())
-				fens.push_back(fen);
+        while (getline(file, fen))
+            if (!fen.empty())
+                fens.push_back(fen);
 
-	}
+    }
 
-	list.emplace_back("setoption name Threads value " + threads);
+    list.emplace_back("setoption name Threads value " + threads);
 #if STOCKFISH
-	list.emplace_back("setoption name Hash value " + ttSize);
+    list.emplace_back("setoption name Hash value " + ttSize);
 #else
     list.emplace_back("setoption name USI_Hash value " + ttSize);
 #endif
-	// 🤔 どうせ内部的にしか使わない符号みたいなものなので"usinewgame"に変更しないことにする。
+    // Stockfishと同じ内部コマンド名を使い、bench実行時にsearch_clear()を呼ぶ。
     list.emplace_back("ucinewgame");
 
-	for (const std::string& fen : fens)
-		if (fen.find("setoption") != std::string::npos)
-			list.emplace_back(fen);
-		else
-		{
+    for (const std::string& fen : fens)
+        if (fen.find("setoption") != std::string::npos)
+            list.emplace_back(fen);
+        else
+        {
 #if STOCKFISH
-			list.emplace_back("position fen " + fen);
+            list.emplace_back("position fen " + fen);
 #else
             list.emplace_back("position sfen " + fen);
 #endif
-			list.emplace_back(go);
-		}
+            list.emplace_back(go);
+        }
 
-	return list;
+    return list;
 }
 
 BenchmarkSetup setup_benchmark(std::istream& is) {

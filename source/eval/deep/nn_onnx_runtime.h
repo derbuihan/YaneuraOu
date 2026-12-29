@@ -6,9 +6,22 @@
 #if defined(YANEURAOU_ENGINE_DEEP)
 #if defined(ONNXRUNTIME)
 
+#include <memory>
+
 // ONNX Runtimeを使う場合。
 // やねうら王Wiki「ふかうら王のビルド手順」を確認すること。
 // https://github.com/yaneurao/YaneuraOu/wiki/ふかうら王のビルド手順
+
+#if defined(__MINGW32__)
+// ONNX Runtime 1.12のWindowsヘッダーが使う定義を、MinGWの標準C++モードで補う。
+#include <specstrings.h>
+#ifndef _stdcall
+#define _stdcall __stdcall
+#endif
+#ifndef _Frees_ptr_opt_
+#define _Frees_ptr_opt_
+#endif
+#endif // defined(__MINGW32__)
 
 #include <onnxruntime_cxx_api.h>
 

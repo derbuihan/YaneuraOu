@@ -9,16 +9,17 @@ namespace YaneuraOu {
 //     拡張hash key
 // --------------------
 
-// 関数の引数に直接書くと(rand関数呼び出しの)評価順序が既定されていないので困る。C++11では左からのはずなのだがVC++2015ではそうなっていない。
+// 使用するワードは左から順に評価する。未使用ワードはラムダの引数として評価するが、
+// その引数同士の評価順序は未規定。Position::init()は乱数を事前に順番に生成する。
 #if HASH_KEY_BITS <= 64
 #define SET_HASH(x,p0,p1,p2,p3) { x = (p0); auto dummy_func = [](u64,u64,u64){}; dummy_func(p1,p2,p3); }
 #elif HASH_KEY_BITS <= 128
-#define SET_HASH(x,p0,p1,p2,p3) { Key _K0=(p0); Key _K1=(p1); x.set(_K0, _K1); auto dummy_func = [](u64,u64){}; dummy_func(p2,p3); }
+#define SET_HASH(x,p0,p1,p2,p3) { Key hashWord0=(p0); Key hashWord1=(p1); x.set(hashWord0, hashWord1); auto dummy_func = [](u64,u64){}; dummy_func(p2,p3); }
 #else
-#define SET_HASH(x,p0,p1,p2,p3) { Key _K0=(p0); Key _K1=(p1); Key _K2=(p2); Key _K3=(p3); x.set(_K0, _K1, _K2, _K3); }
+#define SET_HASH(x,p0,p1,p2,p3) { Key hashWord0=(p0); Key hashWord1=(p1); Key hashWord2=(p2); Key hashWord3=(p3); x.set(hashWord0, hashWord1, hashWord2, hashWord3); }
 #endif
 
-// 置換表で用いるためにPositionクラスから得られるhash keyを64bit版の他に128,256bitに変更することが出来るのでそのための構造体。
+// Positionで使うHASH_KEYを64/128/256bitから選ぶための型。TTのキー型Keyは64bit固定。
 
 // hash key 64bit版
 using Key64 = uint64_t;
@@ -44,8 +45,6 @@ struct alignas(16) Key128
 #if defined (USE_SSE2)
 	Key128(const Key128& bb) { _mm_store_si128(&this->m, bb.m); }
 	Key128& operator = (const Key128& rhs) { _mm_store_si128(&this->m, rhs.m); return *this; }
-#else
-	// 定義不要？
 #endif
 
 	// 下位64bitをk0、上位64bitをk1にする。
@@ -57,10 +56,7 @@ struct alignas(16) Key128
 #endif
 	}
 
-	// これ暗黙で変換するの便利だが、バグに気づかずに危ない意味があるな…。
-	//operator Key() const { return extract64<0>(); }
-
-	// _u64[n]を取り出す。SSE4の命令が使えるときはそれを使う。
+	// p[n]を取り出す。64bit環境でSSE4.1が使えるときは専用命令を使う。
 	// n == 0なら下位64bit、n == 1なら上位64bitが取り出される。
 	template <int n>
 	u64 extract64() const
@@ -108,7 +104,7 @@ struct alignas(16) Key128
     }
 
 	// Key64への暗黙の変換子
-	operator Key64() const { return static_cast<int64_t>(extract64<0>()); }
+	operator Key64() const { return extract64<0>(); }
 };
 
 static std::ostream& operator << (std::ostream& os, const Key128& k)
@@ -148,7 +144,7 @@ struct alignas(32) Key256
 
 	//operator Key() const { return extract64<0>(); }
 
-	// p[n]を取り出す。SSE4の命令が使えるときはそれを使う。
+	// p[n]を取り出す。64bit環境でAVX2が使えるときは専用命令を使う。
 	template <int n>
 	u64 extract64() const
 	{
@@ -188,13 +184,13 @@ struct alignas(32) Key256
 	Key256 operator ^ (const Key256& rhs) const { return Key256(*this) ^= rhs; }
 
 	// Key64への暗黙の変換子
-    operator Key64() const { return static_cast<int64_t>(extract64<0>()); }
+    operator Key64() const { return extract64<0>(); }
 };
 
 static std::ostream& operator << (std::ostream& os, const Key256& k)
 {
 	// 上位bitから出力する。(数字ってそういうものであるから…)
-	os <<  k.extract64<3>() << ":" << k.extract64<2>() <<  k.extract64<1>() << ":" << k.extract64<0>();
+	os <<  k.extract64<3>() << ":" << k.extract64<2>() << ":" << k.extract64<1>() << ":" << k.extract64<0>();
 	return os;
 }
 

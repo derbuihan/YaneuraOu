@@ -19,20 +19,28 @@
 #include <cstdint>
 #include <type_traits>
 
+#if !STOCKFISH
 #include <iostream>     // iostreamに対する<<使うので仕方ない
 #include <string>       // std::string使うので仕方ない
 #include <algorithm>    // std::max()を使うので仕方ない
 #include <limits>		// std::numeric_limitsを使うので仕方ない
 #include <vector>       // std::vector
+#endif
 
 #include "misc.h"
+#if !STOCKFISH
 #include "extra/bitop.h"
+#endif
 
 #if defined(_MSC_VER)
 // Disable some silly and noisy warnings from MSVC compiler
+// MSVCの不要な警告を抑制する。
 #pragma warning(disable: 4127) // Conditional expression is constant
+                              // 条件式が定数。
 #pragma warning(disable: 4146) // Unary minus operator applied to unsigned type
+                              // 符号なし型に単項マイナスを適用。
 #pragma warning(disable: 4800) // Forcing value to bool 'true' or 'false'
+                              // 値をbool型に変換。
 #endif
 
 /// Predefined macros hell:
@@ -43,6 +51,7 @@
 /// _MSC_VER                Compiler is MSVC
 /// _WIN32                  Building on Windows (any)
 /// _WIN64                  Building on Windows 64 bit
+/// コンパイラーとWindowsの対象環境を示す定義済みマクロ。
 
 namespace YaneuraOu {
 
@@ -51,8 +60,6 @@ constexpr bool HasPext = true;
 #else
 constexpr bool HasPext = false;
 #endif
-
-class Position;
 
 // TTなどで使うキーは常に64bit。局面の完全なキーは設定に応じて切り替える。
 using Key = u64;
@@ -76,9 +83,6 @@ using HASH_KEY = Key256;
 constexpr int     int_max   = (std::numeric_limits<int>    ::max)();
 constexpr int     int_min   = (std::numeric_limits<int>    ::min)();
 constexpr i64 int64_max = (std::numeric_limits<i64>::max)();
-constexpr i64 int64_min = (std::numeric_limits<i64>::min)();
-constexpr size_t  size_max  = (std::numeric_limits<size_t> ::max)();
-constexpr size_t  size_min  = (std::numeric_limits<size_t> ::min)();
 
 // --------------------
 //      手番
@@ -102,7 +106,8 @@ std::ostream& operator<<(std::ostream& os, Color c);
 // --------------------
 
 //  例) FILE_3なら3筋。
-// 📝 Stockfishではuint8_tに変更になっているが、それだとダウンカウントできないのであとで見直す。
+// Stockfishはu8を使う。将棋版は FILE_1 以上を条件とする降順ループがあるためi8を使う。
+// u8のまま0からデクリメントすると循環し、そのループが終了しない。
 enum File : i8 { FILE_1, FILE_2, FILE_3, FILE_4, FILE_5, FILE_6, FILE_7, FILE_8, FILE_9 , FILE_NB , FILE_ZERO=0 };
 
 // 正常な値であるかを検査する。assertで使う用。
@@ -124,7 +129,8 @@ static std::ostream& operator<<(std::ostream& os, File f) { os << (char)('1' + f
 // --------------------
 
 // 例) RANK_4なら4段目。
-// 📝 Stockfishではuint8_tに変更になっているが、それだとダウンカウントできないのであとで見直す。
+// Stockfishはu8を使う。将棋版は RANK_1 以上を条件とする降順ループがあるためi8を使う。
+// u8のまま0からデクリメントすると循環し、そのループが終了しない。
 enum Rank : i8 { RANK_1, RANK_2, RANK_3, RANK_4, RANK_5, RANK_6, RANK_7, RANK_8, RANK_9 , RANK_NB , RANK_ZERO = 0};
 
 // 正常な値であるかを検査する。assertで使う用。
@@ -183,8 +189,8 @@ enum Square : i8
 	SQ_NONE   = SQ_NB,       // Stockfishとの互換性維持のために定義
 	SQ_NB_PLUS1 = SQ_NB + 1, // 玉がいない場合、SQ_NBに移動したものとして扱うため、配列をSQ_NB+1で確保しないといけないときがあるのでこの定数を用いる。
 
-	// 方角に関する定数。StockfishだとNORTH=北=盤面の下を意味するようだが、
-	// わかりにくいのでやねうら王ではストレートな命名に変更する。
+	// 方角に関する定数。StockfishのNORTHはrankが増える方向(通常表示では上)を表す。
+	// 将棋版は升番号の体系が異なるため、盤面上の上下左右をSQ_U/D/L/Rで表す。
 	SQ_D = +1, // 下(Down)
 	SQ_R = -9, // 右(Right)
 	SQ_U = -1, // 上(Up)
@@ -204,9 +210,6 @@ enum Square : i8
 // sqが盤面の内側を指しているかを判定する。assert()などで使う用。
 // 駒は駒落ちのときにSQ_NBに移動するので、値としてSQ_NBは許容する。
 constexpr bool is_ok(Square sq) { return SQ_ZERO <= sq && sq <= SQ_NB; }
-
-// sqが盤面の内側を指しているかを判定する。assert()などで使う用。玉は盤上にないときにSQ_NBを取るのでこの関数が必要。
-constexpr bool is_ok_plus1(Square sq) { return SQ_ZERO <= sq && sq < SQ_NB_PLUS1; }
 
 // 与えられたSquareに対応する筋を返すテーブル。file_of()で用いる。
 constexpr File SquareToFile[SQ_NB_PLUS1] =
@@ -249,7 +252,8 @@ constexpr Rank rank_of(Square sq) { /* return (Rank)(sq % 9); */ /*ASSERT_LV2(is
 // 筋(File)と段(Rank)から、それに対応する升(Square)を返す。
 constexpr Square operator | (File f, Rank r) { Square sq = (Square)(f * 9 + r); /* ASSERT_LV2(is_ok(sq));*/ return sq; }
 
-// ２つの升のfileの差、rankの差のうち大きいほうの距離を返す。sq1,sq2のどちらかが盤外ならint_maxが返る。
+// 盤上の2升について、筋の差と段の差の大きいほうを距離として返す。
+// sq1、sq2には盤上の升を渡す。SQ_NONEの距離や、盤外入力に対するint_maxの返却は保証しない。
 constexpr int dist(Square sq1, Square sq2) { return (!is_ok(sq1) || !is_ok(sq2)) ? int_max : (std::max)(abs(file_of(sq1) - file_of(sq2)), abs(rank_of(sq1) - rank_of(sq2))); }
 
 // 移動元、もしくは移動先の升sqを与えたときに、そこが成れるかどうかを判定する。
@@ -397,8 +401,9 @@ namespace Effect8
 // ただし玉はsq3として、sq1,sq2は同じ側にいるものとする。(玉を挟んでの一直線は一直線とはみなさない)
 static bool aligned(Square sq1, Square sq2, Square sq3/* is ksq */)
 {
-	auto d1 = Effect8::directions_of(sq1, sq3);
-	return d1 && d1 == Effect8::directions_of(sq2, sq3);
+    // directions_of()は0または1bit。ANDで非ゼロ判定と同方向の比較をまとめる。
+    // 両方の向きを反転しても同方向かは変わらない。玉を始点に揃え、表の行アドレスを共用する。
+    return Effect8::directions_of(sq3, sq1) & Effect8::directions_of(sq3, sq2);
 }
 
 // --------------------
@@ -407,6 +412,13 @@ static bool aligned(Square sq1, Square sq2, Square sq3/* is ksq */)
 
 // 通常探索時の最大探索深さ
 constexpr int MAX_PLY = MAX_PLY_NUM;
+
+#if STOCKFISH
+constexpr int MAX_HIST  = 512;                         // must be power of two
+// 履歴リングのサイズは2の冪でなければならない。
+static_assert(MAX_HIST >= MAX_PLY + 10 + 50 * 2 + 1);  // search depth + 50 move rule hist
+// 探索深さと50手ルールの履歴を保持できることを確認する。
+#endif
 
 // 探索深さを表現する型
 using Depth = int;
@@ -444,14 +456,12 @@ constexpr Depth DEPTH_NONE         = -3;
 //     評価値の性質
 // --------------------
 
-// searchで探索窓を設定するので、この窓の範囲外の値が返ってきた場合、
-// high fail時はこの値は上界(真の値はこれより小さい)、low fail時はこの値は下界(真の値はこれより大きい)
-// である。
+// 探索窓の範囲外の値が返った場合、fail-highは下界、fail-lowは上界となる。
 enum Bound : u8 {
-	BOUND_NONE,  // 探索していない(DEPTH_NONE)ときに、最善手か、静的評価スコアだけを置換表に格納したいときに用いる。
-	BOUND_UPPER, // 上界(真の評価値はこれより小さい) = 詰みのスコアや、nonPVで評価値があまり信用ならない状態であることを表現する。
-	BOUND_LOWER, // 下界(真の評価値はこれより大きい)
-	BOUND_EXACT = BOUND_UPPER | BOUND_LOWER // 真の評価値と一致している。PV nodeでかつ詰みのスコアでないことを表現する。
+	BOUND_NONE,  // 探索値のboundがない。静的評価値などだけを保存するときに用いる。
+	BOUND_UPPER, // 上界。真の評価値はこの値以下。
+	BOUND_LOWER, // 下界。真の評価値はこの値以上。
+	BOUND_EXACT = BOUND_UPPER | BOUND_LOWER // 真の評価値と一致する。
 };
 
 // --------------------
@@ -491,7 +501,7 @@ constexpr Value VALUE_DRAW     = 0;
 // 無効な値
 constexpr Value VALUE_NONE     = 32002;
 
-// Valueの取りうる最大値(最小値はこの符号を反転させた値)
+// 探索窓に使う正の無限大。無効値を示すVALUE_NONEはこれより大きい。
 constexpr Value VALUE_INFINITE = 32001;
 
 // 0手詰めのスコア(rootで詰んでいるときのscore)
@@ -518,17 +528,10 @@ constexpr Value VALUE_MAX_EVAL =  VALUE_SUPERIOR;
 constexpr Value VALUE_MIN_EVAL = -VALUE_MAX_EVAL;
 
 // 評価関数がまだ呼び出されていないということを示すのに使う特殊な定数
-// StateInfo::sum.p[0][0]にこの値を格納して、マーカーとするのだが、このsumのp[0][0]は、ΣBKPPの計算結果であり、
+// 旧評価関数のAccumulatorが持つsum.p[0][0]にこの値をマーカーとして格納する。
+// このsumのp[0][0]はΣBKPPの計算結果であり、
 // 16bitの範囲で収まるとは限らないため、もっと大きな数にしておく必要がある。
 constexpr Value VALUE_NOT_EVALUATED = INT32_MAX;
-
-// ply手で詰ませるときのスコア
-constexpr Value mate_in(int ply) { return (Value)(VALUE_MATE - ply); }
-
-// ply手で詰まされるときのスコア
-// 💡 現局面で詰まされているなら、mated_in(1)
-constexpr Value mated_in(int ply) { return (Value)(-VALUE_MATE + ply); }
-
 
 // ValueがVALUE_NONEでなければtrue。
 constexpr bool is_valid(Value value) { return value != VALUE_NONE; }
@@ -539,7 +542,7 @@ constexpr bool is_win(Value value) {
 	return value >= VALUE_TB_WIN_IN_MAX_PLY;
 }
 
-// Valueが詰まされ確定のスコアより低いならtrue。
+// Valueが詰まされ確定の閾値以下ならtrue。
 constexpr bool is_loss(Value value) {
 	assert(is_valid(value));
 	return value <= VALUE_TB_LOSS_IN_MAX_PLY;
@@ -562,6 +565,12 @@ constexpr bool is_mated(Value value) {
 
 constexpr bool is_mate_or_mated(Value value) { return is_mate(value) || is_mated(value); }
 
+// ルートからply手で詰ませるときのスコア。
+constexpr Value mate_in(int ply) { return VALUE_MATE - ply; }
+
+// ルートからply手で詰まされるときのスコア。
+// 探索中の局面が詰んでいる場合はmated_in(ss->ply)を使う。
+constexpr Value mated_in(int ply) { return -VALUE_MATE + ply; }
 
 
 // --------------------
@@ -626,7 +635,7 @@ enum Piece : u8
 
 // USIプロトコルで駒を表す文字列を返す。
 // 駒打ちの駒なら先頭に"D"。
-static std::string usi_piece(Piece pc) { return (pc & 32) ? "D":""
+static std::string usi_piece(Piece pc) { return ((pc & 32) ? "D" : "")
 		  + std::string(USI_PIECE).substr((pc & 31) * 2, 2); }
 
 // 駒に対して、それが先後、どちらの手番の駒であるかを返す。
@@ -662,7 +671,7 @@ constexpr PieceType raw_type_of(Piece pc) { return (PieceType)(pc & 7); }
 
 // 成ってない駒を返す。
 // 例) 成銀→銀 , 後手の馬→後手の角
-// ただし、pc == KINGでの呼び出しはNO_PIECEが返るものとする。
+// 玉を渡すと、先手玉ではNO_PIECE、後手玉ではPIECE_WHITEが返る。
 constexpr Piece raw_of(Piece pc) { return (Piece)(pc & ~8); }
 
 // pcとして先手の駒を渡し、cが後手なら後手の駒を返す。cが先手なら先手の駒のまま。pcとしてNO_PIECEは渡してはならない。
@@ -683,10 +692,6 @@ constexpr bool is_ok(Piece pc) { return /* NO_PIECE <= pc && */ pc < PIECE_NB; }
 std::string pretty(Piece pc);
 static std::string pretty(PieceType pt) { return pretty((Piece)pt); }
 
-// ↑のpretty()だと先手の駒を表示したときに先頭にスペースが入るので、それが嫌な場合はこちらを用いる。
-static std::string pretty2(Piece pc) { ASSERT_LV1(color_of(pc) == BLACK); auto s = pretty(pc); return s.substr(1, s.length() - 1); }
-static std::string pretty2(PieceType pt) { return pretty2((Piece)pt); }
-
 // USIで、盤上の駒を表現する文字列
 // ※　歩Pawn 香Lance 桂kNight 銀Silver 角Bishop 飛Rook 金Gold 王King
 extern std::string PieceToCharBW;
@@ -699,7 +704,8 @@ static std::ostream& operator<<(std::ostream& os, PieceType pc) { return os << (
 //        駒箱
 // --------------------
 
-// Positionクラスで用いる、駒リスト(どの駒がどこにあるのか)を管理するときの番号。
+// 評価関数の入力数と一時配列の玉の位置を表す旧来の定数。
+// Position上で個々の駒を追跡する番号としては使わない。
 enum PieceNumber : u8
 {
   PIECE_NUMBER_PAWN = 0, PIECE_NUMBER_LANCE = 18, PIECE_NUMBER_KNIGHT = 22, PIECE_NUMBER_SILVER = 26,
@@ -730,7 +736,7 @@ class Move;
 class Move16;
 
 // USI形式の文字列にする。
-// USI::move(Move m)と同等。互換性のために残されている。
+// USIEngine::move()と同等。互換性のために残されている。
 std::string to_usi_string(Move m);
 std::string to_usi_string(Move16 m);
 
@@ -774,6 +780,8 @@ enum MoveType : u16 {
 };
 
 // 指し手を表現するclass(実体は32bit整数)
+// StockfishのMoveは16bit。将棋版の通常手は下位16bitに移動、上位16bitに移動後の駒情報を持つ。
+// raw()は下位16bitだけを返すので、32bit全体が必要な処理ではto_u32()を使う。
 class Move
 {
 public:
@@ -813,7 +821,7 @@ public:
 	bool is_promote() const { return (data & MOVE_PROMOTE) != 0; }
 
 	// 駒打ち(is_drop()==true)のときの打った駒
-	// 先後の区別なし。PAWN～ROOKまでの値が返る。
+	// 先後の区別なし。PAWN～GOLDまでの手駒の駒種が返る。
 	// ※ 打つ駒のPieceTypeはMoveの bit7..13に格納されている。
 	// ※ assert(is_drop(m))はあってもいいかも。
 	PieceType move_dropped_piece() const { return PieceType((data >> 7) & 0x7f); }
@@ -855,15 +863,14 @@ public:
 	constexpr explicit operator u32() const { return u32(data); }
 
 	// 下位16bit(from,to,drop,promote)をそのまま返す。
+    // Stockfish版はMove全体を返すが、将棋版では上位の駒情報を含まない。
+    // historyの添字等に用いる。32bitの指し手全体が必要ならto_u32()を使う。
     constexpr u16 raw() const { return u16(data); }
 
 	// -- 文字列化
 
 	// USI形式の文字列にする。
 	std::string to_usi_string() const { return YaneuraOu::to_usi_string(*this); }
-
-	// USI形式の文字列からMoveに変換する。
-	static Move from_string(const Position& pos, const std::string usi_move);
 
 	// -- unordered_mapなどで比較するときに用いる。operator<()は定義したくないので、こちらを用いる。
 	struct MoveHash {
@@ -936,9 +943,6 @@ public:
 	// USI形式の文字列にする。
 	std::string to_usi_string() const { return YaneuraOu::to_usi_string(*this); }
 
-	// USI形式の文字列からMove16に変換する。
-	static Move16 from_string(const std::string usi_move);
-
 protected:
 	u16 data;
 };
@@ -965,31 +969,22 @@ constexpr Move make_move_promote(Square from, Square to , Color us , PieceType p
 static Move16 make_move_drop16(PieceType pt, Square to) { return Move16(u32(to) + (u32(pt) << 7) + MOVE_DROP); }
 constexpr Move make_move_drop(PieceType pt, Square to , Color us ) { return Move(u32(to) + (u32(pt) << 7) + MOVE_DROP + (((us ? u32(PIECE_WHITE) : 0) + u32(pt)) << 16)); }
 
-// 移動元の升と移動先の升を逆転させた指し手を生成する。探索部で用いる。
-// ※　最新のStockfishでは使っていないのでもはや不要なのだが一応残しておく。
-// 将棋はチェスと違って元の場所に戻れない駒が多いのでreverse_move()を用いるhistory updateは
-// 大抵、悪影響しかない。
-// また、reverse_move()を用いるならば、ifの条件式に " && !is_drop(move)"が要ると思う。
-static Move16 reverse_move(Move m) { return make_move16(m.to_sq(), m.from_sq()); }
-
 // 指し手を反転させる(盤面を180°回転させた指し手にする)
 // 駒打ちもちゃんと考慮する。mがMOVE_NONEでも良い。(MOVE_NONEが返る)
 // ※　この関数はやねうら王独自拡張。
 //   定跡のprobeで180°反転させた盤面にもhitして欲しいのでそのヘルパー関数として追加した。
 static Move16 flip_move(Move16 m) {
 
-	return 
-		m.is_drop   ()  ? make_move_drop16   (m.move_dropped_piece(), Flip(m.to_sq())):
-        m.is_promote()  ? make_move_promote16(Flip(m.from_sq())     , Flip(m.to_sq())):
-					      make_move16        (Flip(m.from_sq())     , Flip(m.to_sq()));
+    if (m == Move16::none())
+        return m;
+
+    return m.is_drop()    ? make_move_drop16(m.move_dropped_piece(), Flip(m.to_sq()))
+         : m.is_promote() ? make_move_promote16(Flip(m.from_sq()), Flip(m.to_sq()))
+                          : make_move16(Flip(m.from_sq()), Flip(m.to_sq()));
 }
 
 // 見た目に、わかりやすい形式で表示する
 std::string pretty(Move m);
-
-// 移動させた駒がわかっているときに指し手をわかりやすい表示形式で表示する。
-std::string pretty(Move m, Piece movedPieceType);
-static std::string pretty(Move m, PieceType movedPieceType) { return pretty(m, (Piece)movedPieceType); }
 
 // --------------------
 //       手駒
@@ -1070,9 +1065,9 @@ constexpr void add_hand(Hand &hand, PieceType pr) { hand = Hand(hand + PIECE_TO_
 constexpr void sub_hand(Hand &hand, PieceType pr) { hand = Hand(hand - PIECE_TO_HAND[pr]); }
 
 
-// 手駒h1のほうがh2より優れているか。(すべての種類の手駒がh2のそれ以上ある)
-// 優等局面の判定のとき、局面のhash key(StateInfo::key() )が一致していなくて、盤面のhash key(StateInfo::board_key() )が
-// 一致しているときに手駒の比較に用いるので、手駒がequalというケースは前提により除外されているから、この関数を以ってsuperiorであるという判定が出来る。
+// h1の各駒種の枚数がh2以上ならtrueを返す。同一の手駒もtrueになる。
+// 千日手判定では、盤面キーが一致し、手番側の手駒が一致しない場合の優劣判定に使う。
+// 詰み探索でも、手駒が同一の場合を含めて使う。
 constexpr bool hand_is_equal_or_superior(Hand h1, Hand h2) { return ((h1-h2) & HAND_BORROW_MASK) == 0; }
 
 // 手駒を表示する(USI形式ではない) デバッグ用
@@ -1099,12 +1094,6 @@ enum HandKind : u32 {
 // 例えば歩の枚数であれば5bitで表現できるが、011111bを加算すると1枚でもあれば桁あふれしてbit5が1になる。	
 // これをPEXT32で回収するという戦略。	
 static HandKind toHandKind(Hand h) { return (HandKind)PEXT32(h + HAND_BIT_MASK, HAND_BORROW_MASK); }
-
-// 特定種類の駒を持っているかを判定する	
-constexpr bool hand_exists(HandKind hk, Piece pt) { /* ASSERT_LV2(PIECE_HAND_ZERO <= pt && pt < PIECE_HAND_NB); */ return static_cast<bool>(hk & (1 << (pt - 1))); }
-
-// 歩以外の手駒を持っているかを判定する	
-constexpr bool hand_exceptPawnExists(HandKind hk) { return hk & ~HAND_KIND_PAWN; }
 
 // 手駒の有無を表示する(USI形式ではない) デバッグ用	
 //std::ostream& operator<<(std::ostream& os, HandKind hk);
@@ -1147,8 +1136,8 @@ enum RepetitionState
 	REPETITION_WIN,      // 連続王手の千日手による勝ち
 	REPETITION_LOSE,     // 連続王手の千日手による負け
 	REPETITION_DRAW,     // 連続王手ではない普通の千日手
-	REPETITION_SUPERIOR, // 優等局面(盤上の駒が同じで手駒が相手より優れている)
-	REPETITION_INFERIOR, // 劣等局面(盤上の駒が同じで手駒が相手より優れている)
+	REPETITION_SUPERIOR, // 同じ盤面・手番の過去局面に比べ、手番側の手駒が優れている。
+	REPETITION_INFERIOR, // 同じ盤面・手番の過去局面に比べ、手番側の手駒が劣っている。
 	REPETITION_NB,
 };
 
@@ -1163,53 +1152,6 @@ std::ostream& operator<<(std::ostream& os, RepetitionState rs);
 // 引き分け時のスコア
 extern Value drawValueTable[REPETITION_NB][COLOR_NB];
 static Value draw_value(RepetitionState rs, Color c) { /* ASSERT_LV3(is_ok(rs)); */ return drawValueTable[rs][c]; }
-
-// --------------------
-//      評価関数
-// --------------------
-
-class OptionsMap;
-
-namespace Eval
-{
-
-// BonanzaでKKP/KPPと言うときのP(Piece)を表現する型。
-/*
-    📓 AVX2を用いて評価関数を最適化するときに32bitでないと困る。
-		AVX2より前のCPUではこれは16bitでも構わないのだが、
- 　		1) 16bitだと32bitだと思いこんでいてオーバーフローさせてしまうコードを書いてしまうことが多々あり、保守が困難。
-	 　	2) ここが32bitであってもそんなに速度低下しないし、それはSSE4.2以前に限るから許容範囲。
-		という2つの理由から、32bitに固定する。
-*/
-enum BonaPiece : i32;
-
-}
-
-// --------------------
-//      UnitTest
-// --------------------
-
-// 前方宣言だけ。
-// 実際に使う時は、"testcmd/unit_test.h"をincludeせよ。
-// 使い方については、Position::UnitTest()などを参考にすること。
-namespace Test
-{
-	class UnitTester;
-	void UnitTest(Position& pos,std::istringstream& is);
-}
-
-// --------------------
-//      Engine
-// --------------------
-
-// 思考エンジンinterface
-class IEngine;
-
-// thread管理class
-class ThreadPool;
-
-// EngineFuncRegisterで登録されたEngineのうち、priorityの一番高いエンジンを起動する。
-void run_engine_entry();
 
 } // namespace YaneuraOu
 
@@ -1227,10 +1169,6 @@ struct std::hash<YaneuraOu::Move16> {
 };
 
 #include "extra/macros.h"
-
-// 自作エンジンのEntry Point。
-// 使い方は自作エンジンのサンプルであるUSER_ENGINEの user-engine/user-search.cpp を参考にすること。
-extern void engine_main();
 
 
 #endif // #ifndef TYPES_H_INCLUDED

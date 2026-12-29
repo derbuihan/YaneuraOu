@@ -7,6 +7,11 @@
 #include <optional>
 #include <string>
 
+#if !STOCKFISH
+#include <utility>
+#include <vector>
+#endif
+
 #include "misc.h"
 
 namespace YaneuraOu {
@@ -15,7 +20,7 @@ namespace YaneuraOu {
 // カスタムコンパレータを定義します。UCIオプションは大文字と小文字を区別しないためです。
 // ⇨ USIではここがプロトコル上どうなっているのかはわからないが、同様の処理にしておく。
 struct CaseInsensitiveLess {
-	bool operator() (const std::string&, const std::string&) const;
+    bool operator()(const std::string&, const std::string&) const;
 };
 
 class OptionsMap;
@@ -25,7 +30,7 @@ class OptionsMap;
 
 class Option {
    public:
-    // 値が変更された時に呼び出されるevent handlerの型。
+    // 受理した設定の適用時に呼び出すevent handlerの型。同じ値の再設定でも呼ぶ。
     using OnChange = std::function<std::optional<std::string>(const Option&)>;
 
     Option(OnChange = nullptr);
@@ -38,7 +43,7 @@ class Option {
 
     // integer
 #if STOCKFISH
-	Option(int v, int minv, int maxv, OnChange = nullptr);
+    Option(int v, int minv, int maxv, OnChange = nullptr);
 #else
 	// ⇨ 💡 やねうら王では、引数をint64_tに変更
     Option(i64 v, i64 minv, i64 maxv, OnChange = nullptr);
@@ -89,16 +94,16 @@ class Option {
 #endif
 
     // このオプション設定のdefaultの値、現在の値、type。
-    // 💡 typeは USIプロトコルのsetoptionの時に指定できるオプションの型名。
+    // 💡 typeはusi応答のoption行で通知する型名。setoptionではnameとvalueを指定する。
     /*
 		 📓 defaultValueは、USIプロトコルの
 			"option name XXX type YYY default [defaultValue]"の形で表示するときの
 			 文字列をそのまま格納している。
 	
-			このため、type == comboのときは、
-			 USIでは"standard_book.db var no_book var standard_book.db"のようにvarが複数回出てくるし、
-			 同じ値が2回でてくる。
-			 UCIは、"var"は1度しか出てこないので、このため、Stockfishとはコードが異なるので注意。
+			type == comboなら、既定値に続けて各選択肢を"var 選択肢"として格納する。
+			例: "standard_book.db var no_book var standard_book.db"。
+			USIでもUCIでも選択肢ごとにvarを列挙し、既定値と選択肢に同じ値が現れる。
+			やねうら王では、値の検証用マップを作る際にvarと重複した値を除外する。
 	*/
     std::string defaultValue, currentValue, type;
 
@@ -118,7 +123,7 @@ class Option {
     //     この変数は、そのためのもの。
     usize idx = 0;
 
-    // このOptionの設定値が変更された時に呼び出されるevent handler。
+    // このOptionへの設定を受理したときに呼び出すevent handler。値が変わったかは問わない。
     OnChange on_change;
 
     // 親objectへのpointer
@@ -138,7 +143,7 @@ class OptionsMap {
     OptionsMap& operator=(const OptionsMap&) = delete;
     OptionsMap& operator=(OptionsMap&&)      = delete;
 
-	// option項目が変更されてon_change() handlerが呼び出された時に
+	// 受理した設定の適用でon_change() handlerが呼び出された時に
 	// on_change()の返し値を引数にして呼び出されるhandlerを設定する。
     void add_info_listener(InfoListener&&);
 
@@ -150,26 +155,26 @@ class OptionsMap {
     const Option& operator[](const std::string&) const;
 
     // Optionを一つ追加する。options_mapに追加される。
-    void add(const std::string& /* option_name */, const Option& option);
+    void add(const std::string&, const Option& option);
 
     // 保持しているOptionのなかで、このoption_nameを持つものの数。
     // 💡 ある名前のoption項目を持っているかどうかを調べるのに使う。
-    usize count(const std::string& /* option_name */) const;
+    usize count(const std::string&) const;
 
 #if !STOCKFISH
 
     // 📌 やねうら王独自拡張 📌
 
-    // カレントフォルダにfilename(例えば"engine_option_profile.txt")が
-    // あればそれを読み込み、どのエンジンオプション群を生やすかを決定する。
+    // filename(例えば"engine_option_profile.txt")があれば読み込み、オプション群を決める。
+    // 相対パスは実行ファイルのディレクトリを基準にする。
     // このファイルは"usi"応答より前に読む必要があるため、読み込みログは出力しない。
     void read_engine_option_profile(const std::string& filename);
 
     // engine_option_profile.txtでBOOK_OPTIONS=V2が指定されているか。
     bool book_options_v2() const { return book_options_version == 2; }
 
-    // カレントフォルダにfilename(例えば"engine_options.txt")が
-    // あればそれをオプションとしてOptions[]の値をオーバーライドする機能。
+    // filename(例えば"engine_options.txt")があれば、Options[]の値を上書きする。
+    // 相対パスは実行ファイルのディレクトリを基準にする。
     // ここで設定した値は、そのあとfixedフラグが立ち、その後、
     // 通常の"setoption"では変更できない。
     void read_engine_options(const std::string& filename);
@@ -189,10 +194,6 @@ class OptionsMap {
     // 返し値) 値を変更したとき、変更できなかったときいずれも、出力するメッセージを返す。
     std::string set_option_if_exists(const std::string& option_name,
                                      const std::string& option_value);
-
-    // idxを指定して、それに対応するOptionを取得する。
-    // ⚠ 値が存在しないidxを指定すると落ちる。
-    std::pair<const std::string, const Option&> get_option_by_idx(usize idx) const;
 
 #endif
 
@@ -214,43 +215,20 @@ class OptionsMap {
     InfoListener info;
 
 #if !STOCKFISH
+    // idxに対応する名前とOptionへの参照を返す。参照はoptions_mapが存在する間有効。
+    // 存在しないidxは渡さない。assert無効時は先頭要素を返し、空の場合は未定義動作になる。
+    std::pair<const std::string&, const Option&> get_option_by_idx(usize idx) const;
+
     // 指定がなければ従来互換のV1。
     int book_options_version = 1;
 
-    // 思考エンジンがGUIからの"usi"に対して返す"option ..."文字列から
-    // Optionオブジェクトを構築して、それを *this に突っ込む。
-    // "engine_options.txt"というファイルの各行からOptionオブジェクト構築して
-    // Optionの値を上書きするためにこの関数が必要。
-    // "option name USI_Hash type spin default 256"
-    // のような文字列が引数として渡される。
-    // このとき、Optionのhandlerとidxは書き換えない。
+    // 設定の1行を解析し、登録済みOptionの値を検証して上書きする。
+    // 値を受理した場合はfixedにする。既存の型・範囲・handler・idxは変更しない。
     void build_option(const std::string& line);
 #endif
 };
 
-#if !STOCKFISH
-// OptionsMapを参照で使いたい時に使うproxy。(やねうら王独自拡張)
-// 📝 C++ではclass memberの参照型はコンストラクタで初期化(代入)しなければならない。コンストラクタ以外で代入するには、
-//     std::reference_wrapperを用いればいいのだが、これを用いる場合、operator[]がうまく処理できない。
-//     そこで、operator[]を処理できるOptionsMapを用意する。これにより、コンストラクタ以外で代入できる。
-class OptionsMapRef
-{
-public:
-	// 参照のsetter/getter
-	void set_ref(OptionsMap& o) { options = &o; }
-	OptionsMap& get_ref() const { return *options; }
 
-	// -- 以下のmethodはOptionsMapの同名methodに委譲する。
-
-	const Option& operator[](const std::string& option_name) const { return (*options)[option_name]; };
-	void add(const std::string& option_name, const Option& option) { return (*options).add(option_name, option); }
-	usize count(const std::string& option_name) const { return (*options).count(option_name); }
-	bool book_options_v2() const { return (*options).book_options_v2(); }
-
-private:
-	OptionsMap* options = nullptr;
-};
-#endif
 
 } // namespace YaneuraOu
 

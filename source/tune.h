@@ -87,7 +87,7 @@ struct SetRange {
 
 	   TUNE(SetRange(my_range), myValue, my_post_update);
 
-	 範囲を直接設定し、最後にデフォルト値に戻すこともできます:
+	 範囲を直接設定し、最後に以降のパラメーター用の範囲を既定に戻すこともできます:
 
 	   TUNE(SetRange(-100, 100), myValue, SetDefaultRange);
 
@@ -170,6 +170,7 @@ class Tune {
 
 		// パラメーターの範囲
         SetRange    range;
+
     };
 
     // Our facility to fill the container, each Entry corresponds to a parameter
@@ -181,7 +182,8 @@ class Tune {
 	/*
 		📓
 			namesというカンマ区切りの文字列から一つ要素を取り出す。
-			"1, (2,3) , 4"のようになっている場合、呼び出すごとに"1", "2 3", "4"が返ってくる。
+			"1, (2,3) , 4"の場合、呼び出すごとに"1", "(23)", "4"が返る。
+			括弧内のカンマも区切って読み、結果にはカンマを残さず連結する。
 			pop : 取り出した部分の要素を消すフラグ。
 	*/
     static std::string next(std::string& names, bool pop = true);

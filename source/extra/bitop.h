@@ -12,20 +12,17 @@
 #include <intrin.h> // __popcnt, __popcnt64
 #endif
 
-// ターゲット環境でSSE,AVX,AVX2が搭載されていない場合はこれらの命令をsoftware emulationにより実行する。
-// software emulationなので多少遅いが、SSE2,SSE4.1,SSE4.2,AVX,AVX2,AVX-512の使えない環境でそれに合わせたコードを書く労力が省ける。
+// 一部のビット操作には、対応するCPU命令を使えない環境向けのソフトウェア実装がある。
 
 // ----------------------------
 //   include intrinsic header
 // ----------------------------
 
-#if defined(USE_AVX512)
-// immintrin.h から AVX512 関連の intrinsic は読み込まれる
+#if defined(USE_AVX512) || defined(USE_AVX2)
+// immintrin.hからAVX2・AVX512関連のintrinsicを読み込む。
 // intel: https://software.intel.com/sites/landingpage/IntrinsicsGuide/#techs=AVX_512
 // gcc: https://github.com/gcc-mirror/gcc/blob/master/gcc/config/i386/immintrin.h
 // clang: https://github.com/llvm-mirror/clang/blob/master/lib/Headers/immintrin.h
-#include <immintrin.h>
-#elif defined(USE_AVX2)
 #include <immintrin.h>
 #elif defined(USE_SSE42)
 #include <nmmintrin.h>
@@ -115,7 +112,7 @@ inline i32 POPCNT64(uint64_t a) {
 #endif
 
 // ----------------------------
-//      PEXT(AVX2の命令)
+//      PEXT(BMI2の命令)
 // ----------------------------
 
 #if defined(USE_AVX2) && defined(USE_BMI2)
@@ -143,7 +140,7 @@ static u64 pext(u64 val, u64 mask)
 	for (u64 bb = 1; mask; bb += bb) {
 		if ((i64)val & (i64)mask & -(i64)mask)
 			res |= bb;
-		// マスクを1bitずつ剥がしていく実装なので処理時間がbit長に依存しない。
+		// マスクの立っているbitを1つずつ取り除くため、反復回数はそのbit数に等しい。
 		// ゆえに、32bit用のpextを別途用意する必要がない。
 		mask &= mask - 1;
 	}
@@ -243,7 +240,7 @@ struct alignas(32) ymm
 
   ymm() {}
 
-  // MSBが1なら1にする
+  // 各バイトの最上位bitを32bitの値に集める。
   u32 to_uint32() const { return _mm256_movemask_epi8(m); }
 
   ymm& operator |= (const ymm& b1) { m = _mm256_or_si256(m, b1.m); return *this; }
@@ -322,7 +319,7 @@ extern ymm ymm_zero;  // all packed bytes are 0.
 extern ymm ymm_one;   // all packed bytes are 1.
 
 // ----------------------------
-//    BSLR
+//    BLSR
 // ----------------------------
 
 // 最下位bitをresetする命令。

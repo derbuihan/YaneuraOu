@@ -10,12 +10,12 @@
 #include "dlshogi_types.h"
 #include "UctSearch.h"
 #include "PrintInfo.h"
-#include "FukauraOuEngine.h"
 
 #include "../../search.h"
-#include "../../thread.h"
 #include "../../mate/mate.h"
-#include "../../engine.h"
+#include "../../mate/gps_dfpn/shared_mate_table.h"
+#include "../../extra/generic_thread.h"
+#include "../../usioption.h"
 
 namespace dlshogi {
 
@@ -23,79 +23,45 @@ namespace dlshogi {
 //  DlshogiSearcher : dlshogiの探索部で、globalになっていたものをクラス化したもの。
 // --------------------------------------------------------------------
 
-DlshogiSearcher::DlshogiSearcher(FukauraOuEngine& engine) :
-	engine(engine)
+DlshogiSearcher::DlshogiSearcher(DlshogiSharedState sharedState) :
+    search_options(sharedState.searchOptions), book(sharedState.book), threads(sharedState.threads),
+    options(sharedState.options), updates(sharedState.updates), gameRootSfen(sharedState.gameRootSfen),
+    movesFromGameRoot(sharedState.movesFromGameRoot)
 {
 	gc                   = std::make_unique<NodeGarbageCollector>();
     interruption_checker = std::make_unique<SearchInterruptionChecker>(this);
 }
 
-void DlshogiSearcher::add_options(OptionsMap& options) {
-	search_options.add_options(options);
-    search_limits.time_manager.add_options(options);
-}
-
+DlshogiSearcher::~DlshogiSearcher() { FinalizeUctSearch(); }
 
 // GPUの初期化、各UctSearchThreadGroupに属するそれぞれのスレッド数と、各スレッドごとのNNのbatch sizeの設定
 // "isready"に対して呼び出される。
-// スレッドの生成ついでに、詰将棋探索系の初期化もここで行う。
+// スレッド生成後に、詰将棋探索系の初期化もここで行う。
 void DlshogiSearcher::InitGPU(const std::string& model_path, const std::string& model_architecture,
-                              std::vector<int> thread_settings, int policy_value_batch_maxsize)
+                              std::vector<int> thread_settings, int policy_value_batch_maxsize,
+                              const std::string& model_fingerprint)
 {
-	// ----------------------
-	// 必要なスレッド数の算出
-	// ----------------------
-
-	// トータルのスレッド数go
-    size_t total_thread_num = std::accumulate(thread_settings.begin(), thread_settings.end(), 0);
-
-	// スレッド数の合計が0はさすがにおかしい。
-	if (total_thread_num == 0)
+	// 直接呼び出された場合も、従来どおりスレッド数0を受け付けない。
+	if (std::accumulate(thread_settings.begin(), thread_settings.end(), 0) == 0)
 	{
 		sync_cout << "info string Error! : total threads = 0 " << sync_endl;
 		return;
 	}
 
-	// ----------------------
-	//    スレッドの確保
-	// ----------------------
+	// A tree contains evaluations from the previous model and cannot be reused
+	// after its contents or feature architecture changes.
+	if (last_model_fingerprint != model_fingerprint || last_model_architecture != model_architecture
+	    || last_softmax_temperature != search_options.softmax_temperature
+	    || NN::model_may_use_external_data(model_fingerprint)) {
+		if (tree)
+			sync_cout << "info string Model, feature architecture or softmax temperature changed; clearing UCT tree" << sync_endl;
+		tree.reset();
+		last_model_fingerprint = model_fingerprint;
+		last_model_architecture = model_architecture;
+		last_softmax_temperature = search_options.softmax_temperature;
+	}
 
-	/*
-		📓 確保するスレッド数について
-
-			以前のふかうら王では、探索の終了条件を満たしたかを監視するためのスレッドもThreadPoolから割り当てていたのだが、
-			どのみち監視スレッドはCPU負荷が高くないのでこれをわざわざ探索スレッドかのように扱うのは面倒なのでやめることにした。
-
-			また、dfpnスレッドも、あまり考えても仕方がないかと思った。(どうせ、これがあるとメモリ帯域をかなり食い潰すわけで…)
-
-			あと、GC用のスレッドも探索スレッドから割り当てたのだが、それは良くないアイデアだった。
-			(GC処理が終わらなくて、全探索スレッドの終了を待つコードになっているから、bestmoveが返せないことがあるため。)
-
-
-		💡 やねうら王のThreadPoolクラスは、前回と異なるスレッド数であれば自動的に再確保される。
-	*/ 
-
-	auto worker_factory = [&](Search::SharedState& sharedState,
-								const Search::ThreadIds& ids)
-	{
-            auto p = make_unique_large_page<FukauraOuWorker>(
-
-              // Worker基底classが渡して欲しいもの。
-              sharedState, ids,
-
-              // 追加でFukauraOuEngineからもらいたいもの
-              *this, engine);
-
-			return LargePagePtr<Worker>(p.release());  // Worker* に upcast
-        };
-
-	// 探索の終了条件を満たしたかを監視するためのスレッド数
-	const int search_interruption_check_thread_num = 1;
-
-    engine.threads.set(engine.numaContext.get_numa_config(), {engine.options, engine.threads, engine.tt, engine.sharedHists /*, network*/ },
-					engine.updateContext, total_thread_num + search_interruption_check_thread_num , worker_factory);
-
-	// このタイミングで確保しなおす。
+	// GPUごとのスレッド設定が変わった場合、探索グループを作り直す。
 
 	if (thread_settings != last_thread_settings)
     {
@@ -113,7 +79,8 @@ void DlshogiSearcher::InitGPU(const std::string& model_path, const std::string& 
 	for (size_t i = 0; i < search_groups_size ; i++)
 		if (thread_settings[i] > 0)
 			search_groups[i].Initialize(model_path, model_architecture,
-			                            thread_settings[i],/* gpu_id = */int(i), policy_value_batch_maxsize);
+			                            thread_settings[i],/* gpu_id = */int(i), policy_value_batch_maxsize,
+			                            search_options.use_cuda_graph, model_fingerprint);
 
 	sync_cout << "info string All model files have been loaded. " << time.elapsed() << "ms." << sync_endl;
 
@@ -130,17 +97,26 @@ void DlshogiSearcher::InitGPU(const std::string& model_path, const std::string& 
 		for(int j = 0;j < thread_settings[i];++j)
 			thread_id_to_uct_searcher.push_back(search_groups[i].get_uct_searcher(j));
 
-	// GC用のスレッドにもスレッド番号を連番で与えておく。
-	// (WinProcGroup::bindThisThread()用)
-    //gc->set_thread_id(total_thread_num  /* + dfpn_thread_num*/);
+	// GC用スレッドのID設定は現状未使用。アフィニティ設定も未実装。
 
 	// ----------------------
 	// 詰将棋探索系の初期化
 	// ----------------------
 
+	// 全GPUのleaf solverから共有する。isready時は探索停止中。
+    if (search_options.leaf_dfpn_use_gps) {
+        if (!leaf_mate_table_)
+            leaf_mate_table_.reset(new (std::nothrow) YaneuraOu::Mate::GpsDfpn::SharedMateTable(65536));
+        if (!leaf_mate_table_ || !leaf_mate_table_->available()) {
+            leaf_mate_table_.reset();
+            sync_cout << "info string GPS leaf mate table allocation failed; using legacy solver" << sync_endl;
+        }
+    } else
+        leaf_mate_table_.reset();
+
 	// leaf nodeでの詰み探索用のMateSolverの初期化
 	for (auto& uct_searcher : thread_id_to_uct_searcher)
-		uct_searcher->InitMateSearcher(search_options);
+		uct_searcher->InitMateSearcher(search_options, leaf_mate_table_.get());
 
 #if defined(USE_POLICY_BOOK)
 	policy_book.read_book();
@@ -149,7 +125,7 @@ void DlshogiSearcher::InitGPU(const std::string& model_path, const std::string& 
 }
 
 // 探索スレッドの終了(main thread以外)
-void DlshogiSearcher::TeminateThreads()
+void DlshogiSearcher::stop_and_wait_helpers()
 {
 	// 全スレッドに停止命令を送る。
 	search_limits.interruption = true;
@@ -157,7 +133,7 @@ void DlshogiSearcher::TeminateThreads()
 	// Threads.stopはここでは変更しないようにする。(呼び出し元でponderの時に待つのに必要だから)
 
 	// 各スレッドが終了するのを待機する(main以外の探索スレッドが終了するのを待機する)
-    engine.threads.wait_for_search_finished();
+    threads.wait_for_helpers();
 }
 
 // 対局開始時に呼び出されるハンドラ
@@ -165,13 +141,17 @@ void DlshogiSearcher::NewGame()
 {
 }
 
-// 対局終了時に呼び出されるハンドラ
+// 対局終了時の処理。現在のUSIのgameover経路からは呼び出されない。
+// 接続する場合、Stochastic Ponderで巻き戻した局面を元に戻してから呼ぶ必要がある。
 void DlshogiSearcher::GameOver()
 {
 #if defined(ENABLE_POLICY_BOOK_LEARN)
-	// 今回の棋譜をPolicyBookを書き出す必要がある。
-	auto last_position_cmd = Threads.main()->last_position_cmd_string;
-	auto sfen = last_position_cmd.substr(strlen("position "));
+	// Engineが保持する開始局面と指し手列をpositionコマンド形式に戻す。
+	// 開始局面が未指定の場合は、通常の探索開始時と同じく平手初期局面を使う。
+	std::string sfen = "sfen " + (gameRootSfen.empty() ? StartSFEN : gameRootSfen);
+	sfen += " moves";
+	for (Move move : movesFromGameRoot)
+		sfen += " " + to_usi_string(move);
 	policy_book.append_sfen_to_db_bin(sfen);
 #endif
 
@@ -187,7 +167,6 @@ void DlshogiSearcher::SetResignThreshold(const int resign_threshold)
 // 千日手の価値設定
 //   value_black           : この値をroot colorが先手番の時の千日手の価値とみなす。(千分率)
 //   value_white           : この値をroot colorが後手番の時の千日手の価値とみなす。(千分率)
-//   draw_value_from_black : エンジンオプションの"Draw_Value_From_Black"の値。
 void DlshogiSearcher::SetDrawValue(const int value_black, const int value_white)
 {
 	search_options.draw_value_black = (float)value_black / 1000.0f;
@@ -206,15 +185,14 @@ void DlshogiSearcher::SetDrawValue(const int value_black, const int value_white)
 // nodes   : 1局面で詰探索する最大ノード数。
 void DlshogiSearcher::SetPvMateSearch(const int threads, /*const int depth,*/ const int nodes)
 {
-	// 現在生成されているthread数とnodesがぴったり一致するなら、生成しなおす必要はない。
+	// スレッド数とノード数の上限が変わらなければ、作り直す必要はない。
 	if (threads == int(pv_mate_searchers.size()) &&
 		(threads == 0 || pv_mate_searchers[0].get_nodes_limit() == nodes))
 		return; 
 
-	// 個数が異なるので生成しなおす。
+	// スレッド数またはノード数の上限が変わったので作り直す。
 
 	pv_mate_searchers.clear(); // いったんすべて開放
-	pv_mate_searchers.reserve(threads);
 
 	for (int i = 0; i < threads; i++)
 		pv_mate_searchers.emplace_back(nodes, this);
@@ -258,6 +236,9 @@ void DlshogiSearcher::SetLimits(const Position& pos, const Search::LimitsType& l
     auto& s = search_limits;
     auto& o = search_options;
 
+    // goの準備中に初期化し、開始後のノード数に前回の探索を含めない。
+    s.nodes_searched = 0;
+
     // go infiniteされているのか
     s.infinite = limits.infinite;
 
@@ -296,7 +277,7 @@ void DlshogiSearcher::SetLimits(const Position& pos, const Search::LimitsType& l
 #endif
 
     // 持ち時間制御は、やねうら王の time managerをそのまま用いる。
-    search_limits.time_manager.init(limits, pos.side_to_move(), pos.game_ply(), engine.options,
+    search_limits.time_manager.init(limits, pos.side_to_move(), pos.game_ply(), options,
                                     o.max_moves_to_draw);
 }
 
@@ -333,6 +314,17 @@ Move DlshogiSearcher::UctSearchGenmove(Position&                pos,
                                        const std::vector<Move>& moves,
                                        Move&                    ponderMove) {
 
+    // A setoption may be followed by go without another isready. Cached policy
+    // and tree priors were normalized with the previous temperature.
+    if (last_softmax_temperature != search_options.softmax_temperature) {
+        tree = std::make_unique<NodeTree>(gc.get());
+#if defined(ENABLE_NN_CACHE)
+        SetDnnCacheSize(search_options.dnn_cache_size);
+#endif
+        last_softmax_temperature = search_options.softmax_temperature;
+        sync_cout << "info string Softmax temperature changed; clearing UCT tree and NN cache" << sync_endl;
+    }
+
 	// 詰み探索スレッドの停止フラグの初期化
     for (auto& searcher : pv_mate_searchers)
         searcher.Stop(false);
@@ -355,7 +347,7 @@ Move DlshogiSearcher::UctSearchGenmove(Position&                pos,
     tree->ResetToPosition(game_root_sfen, moves);
 
     // ルート局面をコピーしておく。(詰み探索の開始局面などで使いたいため)
-    std::memcpy(&pos_root, &pos, sizeof(Position));
+    pos_root.copy_from(pos);
 
     // 探索開始局面
     Node* current_root         = tree->GetCurrentHead();
@@ -363,9 +355,6 @@ Move DlshogiSearcher::UctSearchGenmove(Position&                pos,
 
     // "go ponder"で呼び出されているかのフラグの設定
     //search_limits.pondering = ponder;
-
-    // 探索ノード数のクリア
-    search_limits.nodes_searched = 0;
 
     // 対局開始からの手数を設定しておく。(持ち時間制御などで使いたいため)
     search_limits.game_ply = pos.game_ply();
@@ -424,7 +413,7 @@ Move DlshogiSearcher::UctSearchGenmove(Position&                pos,
 
     // 定跡DBにhitするか調べる。
 
-    probeResult = book.probe(pos, engine.updateContext);
+    probeResult = book.probe(pos, updates);
     if (probeResult.bestmove)
         goto SEARCH_SKIP;
 
@@ -450,11 +439,8 @@ Move DlshogiSearcher::UctSearchGenmove(Position&                pos,
     for (auto& searcher : pv_mate_searchers)
         searcher.Run();
 
-    // 探索スレッドの開始
-    //StartThreads();
-
 	// main以外のthreadを開始する
-	engine.threads.start_searching();
+	threads.start_searching();
 	// 💡 FukauraOuWorker::start_searching()が呼び出され、FukauraOuWorker::parallel_search()から、
 	//     このclassのparallel_search()がよびだされる 。
 
@@ -473,7 +459,7 @@ Move DlshogiSearcher::UctSearchGenmove(Position&                pos,
         searcher.Stop();
 
     // 探索スレッドの終了(とすべてのスレッドの終了の待機)
-    TeminateThreads();
+    stop_and_wait_helpers();
 
     // PVの詰み探索スレッド終了待機
     for (auto& searcher : pv_mate_searchers)
@@ -501,7 +487,7 @@ SEARCH_SKIP:
         // 💡 このとき、rootMovesの情報を使わないようにしたい。
 
         Search::InfoFull info;
-        info.depth     = 0;
+        info.depth     = probeResult.depth;
         info.selDepth  = 0;
         info.multiPV   = 1;
         info.score     = probeResult.bestscore;
@@ -514,14 +500,14 @@ SEARCH_SKIP:
             pv += " " + probeResult.pondermove.to_usi_string();
         info.pv       = pv;
         info.hashfull = 0; // 不明
-        engine.updateContext.onUpdateFull(info);
+        updates.onUpdateFull(info);
 
 		ponderMove = probeResult.pondermove;
         return probeResult.bestmove;
 	}
 
     // PVの取得と表示
-    auto best = UctPrint::get_best_move_multipv(current_root, search_limits, search_options, engine.updateContext);
+    auto best = UctPrint::get_best_move_multipv(current_root, search_limits, search_options, updates);
 
     // ---------------------
     //   思考した指し手を返す
@@ -585,7 +571,7 @@ void DlshogiSearcher::OutputPvCheck() {
 
         // PV表示
         //get_and_print_pv();
-        UctPrint::get_best_move_multipv(tree->GetCurrentHead(), search_limits, search_options, engine.updateContext);
+        UctPrint::get_best_move_multipv(tree->GetCurrentHead(), search_limits, search_options, updates);
 
         // 出力が終わった時点から数えて pv_interval後以降に再度表示。
         // (前回の出力時刻から数えてしまうと、PVの出力がたくさんあるとき出力が間に合わなくなる)
@@ -612,10 +598,9 @@ void pv_key(Position& pos, Node* node, int ply, u64 keys[]) {
             if (node->child[i].move_count > node->child[max_i].move_count)
                 max_i = i;
 
-        StateInfo si;
         Move      m = node->child[max_i].move;
         //sync_cout << to_usi_string(m) << sync_endl;
-        pos.do_move(m, si);
+        pos.do_move(m);
         pv_key(pos, node->child_nodes[max_i].get(), ply - 1, keys);
         pos.undo_move(m);
     }
@@ -628,7 +613,7 @@ void DlshogiSearcher::InterruptionCheck(const Position& rootPos) {
     auto& o = search_options;
 
     // すでに中断することが確定しているのでここでは何もしない。
-    if (s.interruption || engine.threads.stop)
+    if (s.interruption || threads.stop)
         return;
 
     // 思考時間は、ponderhitからの時間で考える。
@@ -876,8 +861,8 @@ void DlshogiSearcher::InterruptionCheck(const Position& rootPos) {
                 {
                     // rootPosはスレッドごとに用意されているのでmemcpyして問題ない。
                     Position pos;
-                    std::memcpy(&pos, &rootPos, sizeof(Position));
-                    StateInfo si;
+                    pos.copy_from(rootPos);
+
 
                     Move m1 = uct_child[best_i].move;
                     Move m2 = uct_child[second_i].move;
@@ -885,11 +870,11 @@ void DlshogiSearcher::InterruptionCheck(const Position& rootPos) {
                     //sync_cout << to_usi_string(m1) << sync_endl;
                     //sync_cout << to_usi_string(m2) << sync_endl;
 
-                    pos.do_move(m1, si);
+                    pos.do_move(m1);
                     u64 k1[4] = {}, k2[4] = {};
                     pv_key(pos, node1, 3, k1);  // 4手先までのhash key
                     pos.undo_move(m1);
-                    pos.do_move(m2, si);
+                    pos.do_move(m2);
                     pv_key(pos, node2, 3, k2);  // 4手先までのhash key
                     pos.undo_move(m2);
 
@@ -1026,7 +1011,7 @@ void SearchInterruptionChecker::Worker(const Position& rootPos)
 
 	// 終了判定用の関数
 	auto stop = [&]() {
-		return ds->engine.threads.stop.load() || ds->search_limits.interruption;
+		return ds->threads.stop.load() || ds->search_limits.interruption;
 	};
 
 	// 最後に出力した時刻をリセットしておく。

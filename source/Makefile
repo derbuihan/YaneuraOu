@@ -15,7 +15,6 @@
 # YANEURAOU_ENGINE_NNUE_HALFKP_1024X2_8_32 : NNUE型評価関数(halfkp_1024x2-8-32)
 # YANEURAOU_ENGINE_NNUE_HALFKP_1024X2_8_64 : NNUE型評価関数(halfkp_1024x2-8-64)
 # YANEURAOU_ENGINE_NNUE_HALFKP_VM_256X2_32_32 : NNUE型評価関数(halfkp_vm_256x2-32-32)
-# YANEURAOU_ENGINE_SFNN1536 : SFNN without PSQT 1536 (== YANEURAOU_ENGINE_SFNN_halfkahm2_1536_15_32_k3k3)
 # // ⇨ 上記以外のアーキテクチャのNNUE評価関数用のやねうら王をビルドしたい時は、
 # //   やねうら王のビルド手順 - やねうら王 Wiki
 # //   https://github.com/yaneurao/YaneuraOu/wiki/%E3%82%84%E3%81%AD%E3%81%86%E3%82%89%E7%8E%8B%E3%81%AE%E3%83%93%E3%83%AB%E3%83%89%E6%89%8B%E9%A0%86
@@ -23,7 +22,6 @@
 # YANEURAOU_ENGINE_KPPT          : KPPT型評価関数
 # YANEURAOU_ENGINE_KPP_KKPT      : KPP_KKPT型評価関数
 # YANEURAOU_ENGINE_MATERIAL      : 駒得のみの評価関数(複数変種あり。MATERIAL_LEVELで選択できる)
-# TANUKI_MATE_ENGINE             : tanuki- 詰め将棋solver  (2017/05/06～)
 # YANEURAOU_MATE_ENGINE          : やねうら王 詰将棋solver (2020/12/29～)
 # USER_ENGINE                    : USER定義エンジン
 
@@ -38,13 +36,11 @@ YANEURAOU_EDITION = YANEURAOU_ENGINE_NNUE
 #YANEURAOU_EDITION = YANEURAOU_ENGINE_NNUE_HALFKP_1024X2_8_32
 #YANEURAOU_EDITION = YANEURAOU_ENGINE_NNUE_HALFKP_1024X2_8_64
 #YANEURAOU_EDITION = YANEURAOU_ENGINE_NNUE_HALFKP_VM_256X2_32_32
-#YANEURAOU_EDITION = YANEURAOU_ENGINE_SFNN1536
 #YANEURAOU_EDITION = YANEURAOU_ENGINE_SFNN_halfkahm2_1536_15_32_k3k3
 #YANEURAOU_EDITION = YANEURAOU_ENGINE_KPPT
 #YANEURAOU_EDITION = YANEURAOU_ENGINE_KPP_KKPT
 #YANEURAOU_EDITION = YANEURAOU_ENGINE_MATERIAL
 #YANEURAOU_EDITION = YANEURAOU_ENGINE_DEEP_TENSOR_RT_UBUNTU
-#YANEURAOU_EDITION = TANUKI_MATE_ENGINE
 #YANEURAOU_EDITION = YANEURAOU_MATE_ENGINE
 #YANEURAOU_EDITION = USER_ENGINE
 
@@ -89,6 +85,11 @@ TARGET_CPU = AVX2
 #TARGET_CPU = ARMV8_DOTPROD
 #TARGET_CPU = GRAVITON2
 #TARGET_CPU = WASM
+# --- RISC-V (64bit, vector extension)
+#TARGET_CPU = RISCV64_RVV
+# --- LoongArch (64bit, LSX / LASX)
+#TARGET_CPU = LOONGARCH64_LSX
+#TARGET_CPU = LOONGARCH64_LASX
 # -- macOS for Intel
 #TARGET_CPU = APPLEAVX2
 #TARGET_CPU = APPLESSE42
@@ -125,10 +126,14 @@ ENGINE_ARCH_UPPER := $(shell printf '%s' '$(ENGINE_ARCH)' | tr '[:lower:]' '[:up
 NNUE_ARCH         := $(shell printf '%s' '$(ENGINE_ARCH)' | sed -E 's/^[Nn][Nn][Uu][Ee]_//')
 NNUE_ARCH_UPPER   := $(shell printf '%s' '$(NNUE_ARCH)' | tr '[:lower:]' '[:upper:]')
 IS_NNUE_EDITION   := $(filter NNUE NNUE_% SFNN%,$(ENGINE_ARCH_UPPER))
+DUAL_ENGINE ?= 0
+ifneq (,$(filter SFNN2%,$(NNUE_ARCH_UPPER)))
+$(error SFNN2 has been renamed; use SFNNv20)
+endif
 INVALID_ENGINE_ARCH := $(strip $(findstring SFNNWOP,$(ENGINE_ARCH_UPPER)) $(findstring LS9,$(ENGINE_ARCH_UPPER)))
 
 ifneq (,$(INVALID_ENGINE_ARCH))
-$(error Unsupported YANEURAOU_EDITION '$(YANEURAOU_EDITION)'. Use SFNN1536, SFNN_... without suffix, or SFNN_..._hand4/16/64/64z/256/1024 / SFNN_..._k3k3 / SFNN_..._k9k9 / SFNN_..._k9k9z / SFNN_..._k13k13z / SFNN_..._k21k21 / SFNN_..._k29k29 / SFNN_..._progress2/3/4/8/16/32)
+$(error Unsupported YANEURAOU_EDITION '$(YANEURAOU_EDITION)'. Use SFNN_... without suffix, or SFNN_..._hand4/16/64/64z/256/1024 / SFNN_..._k3k3 / SFNN_..._k8k8 / SFNN_..._k9k9 / SFNN_..._k9k9z / SFNN_..._k13k13z / SFNN_..._k21k21 / SFNN_..._k29k29 / SFNN_..._progress2/3/4/8/16/32)
 endif
 
 # エンジンの表示名 (engine displayname)
@@ -241,7 +246,7 @@ else
 		EM_INITIAL_MEMORY_SIZE=$(shell if [ $(MATERIAL_LEVEL) -ge 5 ]; then echo 385875968; else echo 138412032; fi)
 		CPPFLAGS += -Wno-unused-parameter
 		# 🚧 ワークアラウンド : USE_WASM_SIMDは定義しない。
-		#     eval/nnue/wasm_simd.cppのカーネルは重みを行優先の配置で読むが、
+		#     nnue/wasm_simd.cppのカーネルは重みを行優先の配置で読むが、
 		#     USE_SSE42からUSE_SSSE3が有効になるため、AffineTransform::GetWeightIndex()は
 		#     重みをSSSE3向けに並べ替えて格納する。この不整合により、AffineTransformの
 		#     出力が正しくならない。
@@ -327,6 +332,7 @@ PGO_DIR ?= $(OBJDIR)/pgo
 SOURCES  = \
 	main.cpp                                                                   \
 	types.cpp                                                                  \
+	attacks.cpp                                                                \
 	bitboard.cpp                                                               \
 	misc.cpp                                                                   \
 	movegen.cpp                                                                \
@@ -339,7 +345,6 @@ SOURCES  = \
 	timeman.cpp                                                                \
 	memory.cpp                                                                 \
 	engine.cpp                                                                 \
-	search.cpp                                                                 \
 	score.cpp                                                                  \
 	benchmark.cpp                                                              \
 	tune.cpp                                                                   \
@@ -347,6 +352,7 @@ SOURCES  = \
 	book/apery_book.cpp                                                        \
 	book/policybook.cpp                                                        \
 	extra/bitop.cpp                                                            \
+	extra/generic_thread.cpp                                                   \
 	extra/tools.cpp                                                            \
 	extra/system_io.cpp                                                            \
 	extra/parser.cpp                                                            \
@@ -356,12 +362,10 @@ SOURCES  = \
 	mate/mate1ply_without_effect.cpp                                           \
 	mate/mate1ply_with_effect.cpp                                              \
 	mate/mate_solver.cpp                                                       \
-	eval/evaluate_bona_piece.cpp                                               \
-	eval/evaluate.cpp                                                          \
-	eval/evaluate_io.cpp                                                       \
-	eval/evaluate_mir_inv_tools.cpp                                            \
+	evaluate.cpp                                                          \
 	eval/material/evaluate_material.cpp                                        \
 	testcmd/unit_test.cpp                                                      \
+	testcmd/position_test.cpp                                                  \
 	testcmd/mate_test_cmd.cpp                                                  \
 	testcmd/normal_test_cmd.cpp                                                
 
@@ -378,6 +382,8 @@ endif
 ifeq ($(YANEURAOU_EDITION),YANEURAOU_ENGINE_KPPT)
 	SOURCES  +=                                                                \
 		eval/kppt/evaluate_kppt.cpp                                            \
+		engine/yaneuraou-engine/yaneuraou-engine.cpp \
+		engine/yaneuraou-engine/qsearch_psv.cpp \
 		engine/yaneuraou-engine/yaneuraou-search.cpp
 endif
 
@@ -385,11 +391,15 @@ ifeq ($(YANEURAOU_EDITION),YANEURAOU_ENGINE_KPP_KKPT)
 	SOURCES  +=                                                                \
 		eval/kppt/evaluate_kppt.cpp                                            \
 		eval/kpp_kkpt/evaluate_kpp_kkpt.cpp                                    \
+		engine/yaneuraou-engine/yaneuraou-engine.cpp \
+		engine/yaneuraou-engine/qsearch_psv.cpp \
 		engine/yaneuraou-engine/yaneuraou-search.cpp
 endif
 
 ifeq ($(YANEURAOU_EDITION),YANEURAOU_ENGINE_MATERIAL)
 	SOURCES  +=                                                                \
+		engine/yaneuraou-engine/yaneuraou-engine.cpp \
+		engine/yaneuraou-engine/qsearch_psv.cpp \
 		engine/yaneuraou-engine/yaneuraou-search.cpp
 
 	CPPFLAGS += -DMATERIAL_LEVEL=$(MATERIAL_LEVEL)
@@ -445,8 +455,31 @@ ifneq (,$(findstring YANEURAOU_ENGINE_DEEP,$(YANEURAOU_EDITION)))
 		engine/dlshogi-engine/Node.cpp                                  \
 		engine/dlshogi-engine/PvMateSearch.cpp                          \
 		engine/dlshogi-engine/FukauraOuEngine.cpp                       \
+		engine/dlshogi-engine/FukauraOuWorker.cpp                       \
 		engine/dlshogi-engine/SearchOptions.cpp
 
+endif
+
+ifeq ($(DUAL_ENGINE),1)
+ifeq (,$(filter SFNN%,$(NNUE_ARCH_UPPER)))
+$(error DUAL_ENGINE=1 requires a YANEURAOU_ENGINE_SFNN_... edition)
+endif
+# 実験用: 通常のSFNNアーキテクチャを固定したまま、ふかうら王のCPU版も同じ実行ファイルに含める。
+CPPFLAGS += -DYANEURAOU_DUAL_ENGINE -DYANEURAOU_ENGINE_DEEP -DONNXRUNTIME -DORT_NO_EXCEPTIONS -DORT_CPU
+LDFLAGS += -lonnxruntime
+SOURCES += \
+		eval/deep/nn_types.cpp \
+		eval/deep/nn.cpp \
+		eval/deep/nn_onnx_runtime.cpp \
+		eval/deep/nn_tensorrt.cpp \
+		engine/dlshogi-engine/dlshogi_searcher.cpp \
+		engine/dlshogi-engine/PrintInfo.cpp \
+		engine/dlshogi-engine/UctSearch.cpp \
+		engine/dlshogi-engine/Node.cpp \
+		engine/dlshogi-engine/PvMateSearch.cpp \
+		engine/dlshogi-engine/FukauraOuEngine.cpp \
+		engine/dlshogi-engine/FukauraOuWorker.cpp \
+		engine/dlshogi-engine/SearchOptions.cpp
 endif
 
 ifneq (,$(IS_NNUE_EDITION))
@@ -455,6 +488,9 @@ ifneq (,$(IS_NNUE_EDITION))
 		# architecture名に応じて、従来NNUEとSFNNの構成を切り替える。
 		ifneq (,$(filter SFNN%,$(NNUE_ARCH_UPPER)))
 			CPPFLAGS += -DYANEURAOU_ENGINE_SFNN
+			ifneq (,$(filter SFNNV20_HALFKPE9_%,$(NNUE_ARCH_UPPER)))
+				CPPFLAGS += -DLONG_EFFECT_LIBRARY -DUSE_BOARD_EFFECT_PREV
+			endif
 		else
 			CPPFLAGS += -DYANEURAOU_ENGINE_NNUE
 		endif
@@ -465,25 +501,14 @@ ifneq (,$(IS_NNUE_EDITION))
 		else ifeq ($(ENGINE_ARCH_UPPER),NNUE_HALFKPE9)
 			CPPFLAGS += -DEVAL_NNUE_HALFKPE9
 
-		else ifeq ($(ENGINE_ARCH_UPPER),NNUE_HALFKP_512X2_16_32)
-			CPPFLAGS += -DEVAL_NNUE_HALFKP_512X2_16_32
-
-		else ifeq ($(ENGINE_ARCH_UPPER),NNUE_HALFKP_1024X2_8_32)
-			CPPFLAGS += -DEVAL_NNUE_HALFKP_1024X2_8_32
-
-		else ifeq ($(ENGINE_ARCH_UPPER),NNUE_HALFKP_1024X2_8_64)
-			CPPFLAGS += -DEVAL_NNUE_HALFKP_1024X2_8_64
-
 		else ifeq ($(ENGINE_ARCH_UPPER),NNUE_HALFKP_VM_256X2_32_32)
 			CPPFLAGS += -DEVAL_NNUE_HALFKP_VM_256X2_32_32
 
-		else ifeq ($(ENGINE_ARCH_UPPER),SFNN1536)
-			CPPFLAGS += -DYANEURAOU_ENGINE_SFNN1536
 		else
 			# 知らないNNUEのarchitectureなので、architecture headerを動的に生成する。
 			ARCH_HEADER_FILE = \"architectures/$(NNUE_ARCH).h\"
 			CPPFLAGS += -DNNUE_ARCHITECTURE_HEADER=$(ARCH_HEADER_FILE)
-			ARCH_GEN_SCRIPT = $(PYTHON) eval/nnue/architectures/nnue_arch_gen.py $(NNUE_ARCH) eval/nnue/architectures
+			ARCH_GEN_SCRIPT = $(PYTHON) ../tools/build/nnue_arch_gen.py $(NNUE_ARCH) nnue/architectures
 
 			# SFNN_* の層形状に応じたSIMD経路を選択する。
 			ifneq (,$(filter SFNN%,$(NNUE_ARCH_UPPER)))
@@ -496,25 +521,27 @@ ifneq (,$(IS_NNUE_EDITION))
 
 	# 大して大きなファイルではないので全部してしまう。
 	SOURCES += \
-		eval/nnue/evaluate_nnue.cpp                                     \
-		eval/nnue/nnue_test_command.cpp                                 \
-		eval/nnue/features/k.cpp                                        \
-		eval/nnue/features/p.cpp                                        \
-		eval/nnue/features/a2.cpp                                       \
-		eval/nnue/features/half_kp.cpp                                  \
-		eval/nnue/features/half_ka1.cpp                                 \
-		eval/nnue/features/half_ka_hm1.cpp                              \
-		eval/nnue/features/half_ka2.cpp                                 \
-		eval/nnue/features/half_ka_hm2.cpp                              \
-		eval/nnue/features/half_kp_vm.cpp                               \
-		eval/nnue/features/half_relative_kp.cpp                         \
-		eval/nnue/features/half_kpe9.cpp                                \
-		eval/nnue/features/pe9.cpp                                      \
+		nnue/network.cpp                                     \
+		nnue/nnue_test_command.cpp                                 \
+		nnue/features/k.cpp                                        \
+		nnue/features/p.cpp                                        \
+		nnue/features/a2.cpp                                       \
+		nnue/features/half_kp.cpp                                  \
+		nnue/features/half_ka1.cpp                                 \
+		nnue/features/half_ka_hm1.cpp                              \
+		nnue/features/half_ka2.cpp                                 \
+		nnue/features/half_ka_hm2.cpp                              \
+		nnue/features/half_kp_vm.cpp                               \
+		nnue/features/half_relative_kp.cpp                         \
+		nnue/features/half_kpe9.cpp                                \
+		nnue/features/pe9.cpp                                      \
+		engine/yaneuraou-engine/yaneuraou-engine.cpp \
+		engine/yaneuraou-engine/qsearch_psv.cpp \
 		engine/yaneuraou-engine/yaneuraou-search.cpp
 
 	ifneq (,$(findstring em++,$(COMPILER)))
 		SOURCES += \
-			eval/nnue/wasm_simd.cpp
+			nnue/wasm_simd.cpp
 	endif
 	ifeq ($(EVAL_EMBEDDING),ON)
 		CPPFLAGS += -DNNUE_EMBEDDING
@@ -523,17 +550,10 @@ ifneq (,$(IS_NNUE_EDITION))
 			#     wasm-ldがリンクできないため使えない。代わりに、パラメーターを文字列リテラルとして
 			#     持つembedded_nnue.cppをリンクする。このファイルはtools/build/wasm_build.jsが生成する。
 			SOURCES += \
-				eval/nnue/embedded_nnue.cpp
+				nnue/embedded_nnue.cpp
 		endif
 	endif
 endif
-
-
-ifeq ($(YANEURAOU_EDITION),TANUKI_MATE_ENGINE)
-	SOURCES += \
-		engine/tanuki-mate-engine/tanuki-mate-search.cpp
-endif
-
 
 ifeq ($(YANEURAOU_EDITION),YANEURAOU_MATE_ENGINE)
 	SOURCES += \
@@ -571,8 +591,8 @@ CPPFLAGS += -DTARGET_CPU=\"$(TARGET_CPU)\"
 # AMD Ryzenシリーズ
 
 # ZEN1/ZEN2はBMI2命令を使わずPEXTはSoftware Emulationしたほうが速い。
-# さらに、そのコードを使う代わりにMagic Bitboardを使うことで高速化を図る。
-# (USE_BMI2が定義されていない時、自動的にmagic bitboardが用いられる)
+# USE_BMI2を指定しなければ、PEXTを使う箇所ではソフトウェア実装を使用する。
+# 飛車・角の利き計算は、BMI2の有無によらずQugiy系の実装を使用する。
 # ZEN3でPEXTの速度がまともになったらしいのでZEN3以降ではBMI2命令を使うようにする。
 
 ifeq ($(TARGET_CPU),ZEN1)
@@ -643,6 +663,15 @@ else ifeq ($(TARGET_CPU),ARMV8)
 else ifeq ($(TARGET_CPU),ARMV8_DOTPROD)
 	# ARMv8 + Int8 dot product. Stockfishのarmv8-dotprod相当。
 	CPPFLAGS += -DIS_64BIT -DUSE_NEON=8 -DUSE_NEON_DOTPROD -march=armv8.2-a+dotprod
+else ifeq ($(TARGET_CPU),RISCV64_RVV)
+	# RISC-V 64bit + RVV 1.0。対応するRISC-V向けコンパイラーを指定する。
+	CPPFLAGS += -DIS_64BIT -DNO_SSE -DUSE_RVV=1 -march=rv64gcv
+else ifeq ($(TARGET_CPU),LOONGARCH64_LSX)
+	# LoongArch 64bit + LSX。LSX対応のLoongArch向けコンパイラーを指定する。
+	CPPFLAGS += -DIS_64BIT -DNO_SSE -DUSE_LSX=1 -mlsx
+else ifeq ($(TARGET_CPU),LOONGARCH64_LASX)
+	# LoongArch 64bit + LASX。LASX対応のLoongArch向けコンパイラーを指定する。
+	CPPFLAGS += -DIS_64BIT -DNO_SSE -DUSE_LASX=1 -mlasx
 else ifeq ($(TARGET_CPU),APPLEAVX2)
 	CPPFLAGS += -DIS_64BIT -DUSE_AVX2 -DUSE_BMI2 -target x86_64-apple-macos11 -mbmi -mbmi2 -mavx2 -mpopcnt
 else ifeq ($(TARGET_CPU),APPLESSE42)
@@ -660,27 +689,145 @@ endif
 CPPFLAGS += -D$(YANEURAOU_EDITION) -DTARGET_CPU=\"$(TARGET_CPU)\"
 NVCC_CPPFLAGS += -D$(YANEURAOU_EDITION) -DTARGET_CPU=\"$(TARGET_CPU)\"
 
+# config.h で USE_MATE_DFPN が有効になるNNUE・SFNN・詰将棋版・ふかうら王（兼用版を含む）と明示指定時のみ。
+ifneq (,$(filter -DYANEURAOU_ENGINE_NNUE -DYANEURAOU_ENGINE_SFNN -DYANEURAOU_MATE_ENGINE -DYANEURAOU_ENGINE_DEEP -DUSE_MATE_DFPN -DUSE_MATE_DFPN=%,$(CPPFLAGS)))
+	SOURCES += mate/gps_dfpn/osl_arena_map.cpp
+endif
+
+ifeq ($(DUAL_ENGINE_SMOKE),1)
+ifneq ($(DUAL_ENGINE),1)
+$(error DUAL_ENGINE_SMOKE=1 requires DUAL_ENGINE=1)
+endif
+# テスト専用のmainで両エンジンを同時に起動する。
+SOURCES := $(filter-out main.cpp,$(SOURCES)) testcmd/dual_engine_smoke.cpp
+endif
+
+ifeq ($(MATE_ENGINE_INSTANCE_SMOKE),1)
+ifneq ($(YANEURAOU_EDITION),YANEURAOU_MATE_ENGINE)
+$(error MATE_ENGINE_INSTANCE_SMOKE=1 requires YANEURAOU_MATE_ENGINE)
+endif
+# 実装ファイルをテスト側で読み込み、２つの詰将棋エンジンを検証する。
+SOURCES := $(filter-out main.cpp engine/yaneuraou-mate-engine/yaneuraou-mate-search.cpp,$(SOURCES)) testcmd/mate_engine_instance_smoke.cpp
+endif
+
+ifeq ($(GPS_ENGINE_INTERFACE_CORPUS),1)
+ifeq ($(MATE_ENGINE_INSTANCE_SMOKE),1)
+$(error GPS_ENGINE_INTERFACE_CORPUS and MATE_ENGINE_INSTANCE_SMOKE cannot be combined)
+endif
+ifneq ($(YANEURAOU_EDITION),YANEURAOU_MATE_ENGINE)
+$(error GPS_ENGINE_INTERFACE_CORPUS=1 requires YANEURAOU_MATE_ENGINE)
+endif
+# USI経由と直接呼び出しの局面集比較用main。
+SOURCES := $(filter-out main.cpp,$(SOURCES)) testcmd/gps_engine_interface_corpus.cpp
+endif
+
 OBJECTS  = $(addprefix $(OBJDIR)/, $(SOURCES:.cpp=.o))
 CUDA_OBJECTS = $(addprefix $(OBJDIR)/, $(CUDA_SOURCES:.cu=.o))
 OBJC_OBJECTS = $(addprefix $(OBJDIR)/, $(OBJC_SOURCES:.mm=.o))
-DEPENDS  = $(OBJECTS:.o=.d)
+DEPENDS  = $(OBJECTS:.o=.d) $(OBJC_OBJECTS:.o=.d)
 
-all: clean $(TARGET)
-.PHONY : all normal tournament prof profgen profuse pgo clean
+# コマンド変更を検出するため、通常ビルドではcleanを強制しない。
+all: $(TARGET)
+.PHONY : all normal tournament prof profgen profuse pgo clean run_python_script FORCE
 
-$(TARGET): $(OBJECTS) $(CUDA_OBJECTS) $(OBJC_OBJECTS)
-	$(COMPILER) -o $@ $^ $(LDFLAGS) $(CPPFLAGS) $(LIBS)
+.DELETE_ON_ERROR:
 
-$(OBJDIR)/%.o: %.cpp
+pound     := \#
+backslash := $(strip \ )
+define newline
+
+
+endef
+
+# A *.cmd file is a small Makefile stub which keeps the (escaped) command that
+# is used to build the target (either *.o or the engine executable).
+# 各ターゲットの隣にコマンドを記録し、フラグやコンパイラーが変われば再ビルドする。
+
+escape_cmd = \
+  $(subst $(newline),$$(newline),\
+  $(subst $(pound),$$(pound),\
+  $(subst $(backslash),$$(backslash),\
+  $(subst $$,$$$$,$(1)))))
+
+cmd_file = $(dir $(1)).$(notdir $(1)).cmd
+# C:/...のコロンを変数名に残すと、ターゲット固有変数として解釈されるため符号化する。
+cmd_key = saved_cmd_$(subst :,%3A,$(1))
+cmd_record = $(call shell_quote,$(1)) $(call shell_quote,$(compiler_path)) $(call shell_quote,$(compiler_version))$(if $(2), $(call shell_quote,$(2)))
+check_force = $(if $(and $(wildcard $@),$(findstring $(1),$($(call cmd_key,$@))),$(findstring $($(call cmd_key,$@)),$(1))),,FORCE)
+
+make_short_flags = $(filter-out -%,$(firstword $(MAKEFLAGS)))
+make_inspection = $(strip $(foreach mode,n q t,$(findstring $(mode),$(make_short_flags))))
+
+ifeq ($(OS),Windows_NT)
+# MinGWの長いリンク命令を表示・実行・記録用に1つのシェル行へ3重に埋め込むと、
+# Windows/MSYS2の起動経路で引用符付きコマンドが壊れる。表示と記録はmake自身で行う。
+# Stockfishの通常の相対パスと異なり、やねうら王のWindows CIは長い絶対パスのOBJDIRを使う。
+# .dは独立したファイルなので、.cmd.tmpを先に書き、ビルド成功時だけ公開できる。
+# レシピは実行前に展開されるため、$(file)用のディレクトリも展開時に用意する。
+define build_and_record
+$(if $(make_inspection),$(1),$(if $(findstring s,$(make_short_flags)),,$(info $(1)))$(if $(wildcard $(dir $@)),,$(shell mkdir -p $(call shell_quote,$(dir $@))))$(file >$(call cmd_file,$@).tmp,$(call cmd_key,$@) := $(call escape_cmd,$(call cmd_record,$(1),$(2))))rm -f $(call shell_quote,$(call cmd_file,$@))
+$(1)
+mv -f $(call shell_quote,$(call cmd_file,$@).tmp) $(call shell_quote,$(call cmd_file,$@)))
+endef
+else
+build_and_record = $(if $(findstring s,$(make_short_flags)),,printf '%s\n' $(call shell_quote,$(1)) &&) \
+	record=$(call shell_quote,$(call cmd_file,$@)) && \
+	rm -f "$$record" "$$record.tmp" && \
+	$(1) && \
+	$(if $(3),test -s "$$record.tmp" &&) \
+	printf '\n%s\n' $(call shell_quote,$(call cmd_key,$@) := $(call escape_cmd,$(call cmd_record,$(1),$(2)))) \
+	  $(if $(3),$(call shell_quote,$(call escape_cmd,$(3)):)) >> "$$record.tmp" && \
+	mv -f "$$record.tmp" "$$record"
+endif
+
+compiler_path := $(realpath $(shell command -v $(call shell_quote,$(firstword $(COMPILER))) 2>/dev/null))
+compiler_version := $(shell $(COMPILER) --version 2>/dev/null)
+ifneq ($(strip $(CUDA_OBJECTS)),)
+  nvcc_path := $(realpath $(shell command -v nvcc 2>/dev/null))
+  nvcc_version := $(shell nvcc --version 2>/dev/null)
+endif
+
+tracked_targets := $(TARGET) $(OBJECTS) $(CUDA_OBJECTS) $(OBJC_OBJECTS)
+CMD_FILES = $(foreach target,$(tracked_targets),$(call cmd_file,$(target)))
+ifneq ($(MAKECMDGOALS),clean)
+  -include $(CMD_FILES)
+endif
+
+.SECONDEXPANSION:
+
+ifneq (,$(findstring em++,$(COMPILER)))
+ifeq ($(YANEURAOU_EDITION),YANEURAOU_MATE_ENGINE)
+# 巨大な Position::UnitTest の最適化で emsdk 3.1.43 の wasm-ld が約12GiBを消費する。
+# -fno-lto だけでは clang 側に負荷が移るため、テスト用の翻訳単位だけ最適化を外す。
+$(OBJDIR)/testcmd/position_test.o: override CPPFLAGS += -fno-lto -O0
+endif
+endif
+
+link_cmd = $(COMPILER) -o $@ $(OBJECTS) $(CUDA_OBJECTS) $(OBJC_OBJECTS) $(LDFLAGS) $(CPPFLAGS) $(LIBS)
+compile_cpp_cmd = $(COMPILER) $(CPPFLAGS) $(INCLUDE) -o $@ -c $*.cpp
+compile_cuda_cmd = nvcc $(NVCC_CPPFLAGS) $(INCLUDE) -o $@ $*.cu
+compile_objc_cmd = $(COMPILER) $(CPPFLAGS) -fobjc-arc $(INCLUDE) -o $@ -c $*.mm
+
+$(TARGET): $(OBJECTS) $(CUDA_OBJECTS) $(OBJC_OBJECTS) $$(call check_force,$$(call cmd_record,$$(link_cmd)))
+ifeq (,$(make_inspection))
+	+@$(call build_and_record,$(link_cmd))
+else
+	@$(call build_and_record,$(link_cmd))
+endif
+
+$(OBJDIR)/%.o: %.cpp $$(call check_force,$$(call cmd_record,$$(compile_cpp_cmd)))
 	@[ -d $(dir $@) ] || mkdir -p $(dir $@)
-	$(COMPILER) $(CPPFLAGS) $(INCLUDE) -o $@ -c $<
+	@$(call build_and_record,$(compile_cpp_cmd))
 
-$(OBJDIR)/%.o: %.cu
-	nvcc $(NVCC_CPPFLAGS) $(INCLUDE) -o $@ $<
-
-$(OBJDIR)/%.o: %.mm
+$(OBJDIR)/%.o: %.cu $$(call check_force,$$(call cmd_record,$$(compile_cuda_cmd),$$(nvcc_path) $$(nvcc_version)))
 	@[ -d $(dir $@) ] || mkdir -p $(dir $@)
-	$(COMPILER) $(CPPFLAGS) -fobjc-arc $(INCLUDE) -o $@ -c $<
+	@$(call build_and_record,$(compile_cuda_cmd),$(nvcc_path) $(nvcc_version))
+
+$(OBJDIR)/%.o: %.mm $$(call check_force,$$(call cmd_record,$$(compile_objc_cmd)))
+	@[ -d $(dir $@) ] || mkdir -p $(dir $@)
+	@$(call build_and_record,$(compile_objc_cmd))
+
+FORCE:
 
 # https://gcc.gnu.org/onlinedocs/gcc/x86-Options.html
 
@@ -731,6 +878,6 @@ pgo:
 	+$(PGO_COMMAND) all
 
 clean:
-	rm -f $(OBJECTS) $(CUDA_OBJECTS) $(OBJC_OBJECTS) $(DEPENDS) $(TARGET) ${OBJECTS:.o=.gcda}
+	rm -f $(OBJECTS) $(CUDA_OBJECTS) $(OBJC_OBJECTS) $(DEPENDS) $(TARGET) ${OBJECTS:.o=.gcda} $(CMD_FILES) $(addsuffix .tmp,$(CMD_FILES))
 
 -include $(DEPENDS)

@@ -4,13 +4,15 @@
 
 #include <cstring> // memset,wchar_t
 #include <cmath>   // expf,logf
+#include <limits>
 
 #include "../../usi.h"
+#include "../../attacks.h"
 #include "../../bitboard.h"
 
-using namespace std;
-
 namespace YaneuraOu {
+
+using namespace Attacks;
 
 namespace {
 // 指し手に対して、Policy Networkの返してくる配列のindexを返すためのテーブル
@@ -122,14 +124,14 @@ const InputFeatureSpec& input_feature_spec() {
 
 		// 駒種ごとの利き・先後の区別はある。
 		Bitboard attacks[COLOR_NB][PieceTypeNum];
-		memset(&attacks, 0, sizeof(attacks));
+		std::memset(&attacks, 0, sizeof(attacks));
 		// これ本当にゼロクリア必要なのか？あとで
 
 		for (Square sq = SQ_11; sq < SQ_NB; sq++)
 		{
 			Piece pc = position.piece_on(sq);
 			if (pc != NO_PIECE)
-				attacks[color_of(pc)][type_of(pc)] |= effects_from(pc, sq, occupied_bb);
+				attacks[color_of(pc)][type_of(pc)] |= attacks_bb(pc, sq, occupied_bb);
 		}
 
 		// 入力特徴量1を生成する。
@@ -140,7 +142,7 @@ const InputFeatureSpec& input_feature_spec() {
 
 			// 駒種ごとの配置
 			Bitboard bb[PieceTypeNum];
-			memset(&bb, 0, sizeof(bb));
+			std::memset(&bb, 0, sizeof(bb));
 
 			for (PieceType pt = PAWN; pt < (u32)PieceTypeNum; ++pt)
 				bb[pt] = position.pieces(c , pt);
@@ -171,7 +173,7 @@ const InputFeatureSpec& input_feature_spec() {
 				}
 
 				// ある升sqに対するc側の利き数。MAX_ATTACK_NUM以上の利きは、MAX_ATTACK_NUM個であるとみなす。
-				const int num = std::min(MAX_ATTACK_NUM, position.attackers_to(c, sq, occupied_bb).pop_count());
+				const int num = std::min(MAX_ATTACK_NUM, position.attackers_to(c, sq, occupied_bb).popcount());
 				for (int k = 0; k < num; k++)
 				{
 					// 利きの数のlayer数だけ、各layerに対してその升を1にしておく。
@@ -219,7 +221,7 @@ const InputFeatureSpec& input_feature_spec() {
 		}
 
 		// 王手がかかっているか(のlayerが1枚)
-		if (position.in_check()) {
+		if (position.checkers()) {
 			// std::fill_n((*features2)[MAX_FEATURES2_HAND_NUM], SQ_NB, dtype_one);
 			int f2idx = f2idx_b + (int)MAX_FEATURES2_HAND_NUM;
 			packed_features2[f2idx >> 3] |= (1 << (f2idx & 7));
@@ -285,7 +287,7 @@ void make_input_features_sub(const Position& position,
     // 歩以外の駒それぞれに対して
     pieces_without_pawns.foreach ([&](Square sq) {
         Piece pc      = position.piece_on(sq);
-        auto  attacks = effects_from(pc, sq, pieces);
+        auto  attacks = attacks_bb(pc, sq, pieces);
         Color c       = color_of(pc);
 
         /*後手なら符号を反転させる*/;
@@ -461,7 +463,7 @@ void make_input_features_sub(const Position& position,
                 king_count = 1;
             }
 
-            const int own_pieces_count = (position.pieces(c) & ef).pop_count() - king_count;
+            const int own_pieces_count = (position.pieces(c) & ef).popcount() - king_count;
             const int rest_opp_field_num = 10 - own_pieces_count;
             if (rest_opp_field_num < (int)MAX_NYUGYOKU_OPP_FIELD)
             {
@@ -471,7 +473,7 @@ void make_input_features_sub(const Position& position,
                 set_packed_feature(packed_features2, f2idx);
             }
 
-            const int own_big_pieces_count = (position.pieces(c, BISHOP_HORSE, ROOK_DRAGON) & ef).pop_count();
+            const int own_big_pieces_count = (position.pieces(c, BISHOP_HORSE, ROOK_DRAGON) & ef).popcount();
             const int own_small_pieces_count = own_pieces_count - own_big_pieces_count;
             const int val = own_small_pieces_count
                           + hand_count(hand, PAWN) + hand_count(hand, LANCE) + hand_count(hand, KNIGHT)
@@ -488,10 +490,10 @@ void make_input_features_sub(const Position& position,
         }
     }
 
-    if (position.in_check())
+    if (position.checkers())
     {
         // 王手がかかっているか(のlayerが1枚)
-        // std::fill_n((*features2)[MAX_FEATURES2_HAND_NUM], SQ_NB, position.in_check() ? dtype_one : dtype_zero);
+        // std::fill_n((*features2)[MAX_FEATURES2_HAND_NUM], SQ_NB, position.checkers() ? dtype_one : dtype_zero);
         int f2idx = f2idx_b + (int) MAX_FEATURES2_HAND_NUM;
         set_packed_feature(packed_features2, f2idx);
     }
@@ -704,10 +706,12 @@ float           beta                        = 1.0f / default_softmax_temperature
 void set_softmax_temperature(const float temperature) { beta = 1.0f / temperature; }
 
 void softmax_temperature_with_normalize(std::vector<float>& log_probabilities) {
+    if (log_probabilities.empty())
+        return;
 
     // apply beta exponent to probabilities(in log space)
 
-    float max = numeric_limits<float>::min();
+    float max = std::numeric_limits<float>::lowest();
     for (float& x : log_probabilities)
     {
         x *= beta;
@@ -738,9 +742,10 @@ void softmax_temperature_with_normalize(std::vector<float>& log_probabilities) {
         sum += x;
     }
     // normalize
+    const float inv_sum = 1.0f / sum;
     for (float& x : log_probabilities)
     {
-        x /= sum;
+        x *= inv_sum;
     }
 }
 
@@ -753,7 +758,7 @@ float cp_to_value(const Value score, const float eval_coef) {
 
 // 価値(勝率)を評価値[cp]に変換。
 // USIではcp(centi-pawn)でやりとりするので、そのための変換に必要。
-// 	 eval_coef : 勝率を評価値に変換する時の定数。default = 756
+// 	 eval_coef : 対数オッズに掛ける係数。呼び出し側で指定し、Eval_Coefの既定値は285。
 //
 // 返し値 :
 //   +29900は、評価値の最大値

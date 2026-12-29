@@ -11,7 +11,7 @@ class OptionsMap;
 enum Color : u8;
 
 namespace Search {
-	struct LimitsType;
+struct LimitsType;
 }
 
 // The TimeManagement class computes the optimal time to think depending on
@@ -25,8 +25,10 @@ class TimeManagement {
 
 #if !STOCKFISH
     // 起動時に呼び出す。
-    // このclassが使用するengine optionを追加する。
-    void add_options(OptionsMap& options);
+    // このclassが使用するengine optionを追加する。インスタンスは不要。
+    static void add_options(OptionsMap& options);
+    // 共存ビルドではエンジンごとに通信遅延の既定値を指定する。
+    static void add_options(OptionsMap& options, int network_delay);
 #endif
 
     // 今回の思考時間を決定する。
@@ -34,20 +36,19 @@ class TimeManagement {
 	// ⚠ optionsに"USI_Ponder"と"Stochastic_Ponder"オプションが含まれていること。
 #if STOCKFISH
     void init(Search::LimitsType& limits,
-#else
-    // やねうら王はnodes-as-timeによるlimitsの書換えを行わない。
-    void init(const Search::LimitsType& limits,
-#endif
               Color               us,
               int                 ply,
               const OptionsMap&   options,
-#if STOCKFISH
-			  double& originalTimeAdjust
-			  // 💡 やねうら王では使わないことにする。
+              double&             originalTimeAdjust);
 #else
-			  int max_moves_to_draw
+    // やねうら王はnodes-as-timeによるlimitsの書換えを行わない。
+    // originalTimeAdjustは使わず、将棋の最大手数を時間配分の計算に渡す。
+    void init(const Search::LimitsType& limits,
+              Color                     us,
+              int                       ply,
+              const OptionsMap&         options,
+              int                       max_moves_to_draw);
 #endif
-    );
 
     TimePoint optimum() const;
     TimePoint maximum() const;
@@ -61,7 +62,8 @@ class TimeManagement {
 #if STOCKFISH
         return useNodesTime ? TimePoint(nodes()) : elapsed_time();
 #else
-        // 📝 やねうら王ではNodesTimeを使わないのでelapsed()はそのままelapsed_Time()に委譲しておく。
+        // 📝 やねうら王ではNodesTimeを使わないのでelapsed()はそのままelapsed_time()に委譲しておく。
+        (void) nodes;
         return elapsed_time();
 #endif
     }
@@ -72,7 +74,7 @@ class TimeManagement {
 
 
 	// 初期化。
-    // 🌈　やねうら王では使わない。Stockfishとの互換性のために用意。
+    // やねうら王でも対局開始時に呼び出されるが、処理は空。
     void clear();
 
 #if STOCKFISH
@@ -92,16 +94,16 @@ class TimeManagement {
 		  つまり、startTime + search_end <= now()になったら停止。
 	      この条件式の左辺のstartTimeを右辺に移項させると、
 
-		    search_end <= now() - startTime = elpased()
+		    search_end <= now() - startTime = elapsed_time()
 
-		  であり、つまり search_end <= elapsed()がその条件。
+		  であり、つまり search_end <= elapsed_time()がその条件。
 
 		  また、search_endはinit()のなかで 0 に初期化されているので、
 		  search_endが非0であれば、終了が確定していてその時刻が設定されているという意味になる。
 
 		  よって、
-			  search_end && search_end <= elapsed()
-		  という条件式が必要で、これはMainManager::check_time()に書いてある。
+			  search_end && search_end <= elapsed_time()
+		  という条件式が必要で、これは通常探索のSearchManager::check_time()に書いてある。
 	*/
     TimePoint search_end;
 
@@ -110,13 +112,13 @@ class TimeManagement {
     TimePoint round_up(TimePoint t);
 
     // 探索を終了させることが確定しているが、秒単位で切り上げて、search_endにそれを設定したい時に呼び出す。
-	// 💡 引数のeはelapsedTime。これはなくてもelapsedTime()を呼び出せばいいのだが、
-	//     呼び出し元ですでに持っているので、二度elpasedTime()を呼び出すのは嫌だから引数で渡している。
+	// 💡 引数のeは探索開始からの経過時間。呼び出し元ですでに取得しているので、
+	//     elapsed_time()を再度呼び出さず、引数で渡している。
     void set_search_end(TimePoint e);
 
     // ponderhitTimeからの経過時間。
     // 💡 ponderhitTimeは、init()した時にLimitsType::startTimeがコピーされる。
-	//     "ponderhit"したときには、MainManager::set_ponderhit()でその時刻がコピーされる。
+	//     "ponderhit"したときには、各Engineのset_ponderhit()でその時刻がコピーされる。
 	//     よって、"go ponder"での思考でなくともこの変数は使える。
     TimePoint elapsed_time_from_ponderhit() const { return now() - ponderhitTime; };
 
@@ -131,7 +133,7 @@ class TimeManagement {
     bool      isFinalPush = false;    // 🌈 秒読みに突入しているので持ち時間を使い切るべきであるフラグ。
 							  //     つまりはponderhitTimeから数えてminimumTime分は使って欲しい。
     TimePoint startTime;      // 💡 探索開始時刻。LimitsType startTimeの値。
-    TimePoint ponderhitTime;  // 🌈 "ponderhit"した時刻。startTimeからの経過時間ではなく、Timer::now()の生の値。
+    TimePoint ponderhitTime;  // 🌈 "ponderhit"した時刻。startTimeからの経過時間ではなく、now()の生の値。
                               //     "ponderhit"するまではstartTimeと同じ値。
    private:
     // 制限なしを表現する定数
@@ -149,8 +151,7 @@ class TimeManagement {
 	// `nodes as time`モード関連。
 	// 💡 やねうら王ではNodesTimeを使わない。
 
-    bool         useNodesTime   = false;
-
+    bool useNodesTime      = false;
     i64  availableNodes    = -1;
     int  previousMovesToGo = 0;
     i64  cyclicBudget      = 0;
@@ -158,12 +159,8 @@ class TimeManagement {
 #else
     // 📌 以下、やねうら王独自追加。
 
-    // init()の内部実装。
-    void init_(const Search::LimitsType& limits,
-               Color                     us,
-               int                       ply,
-               const OptionsMap&         options,
-               int                       max_moves_to_draw);
+    // rtime用の乱数はエンジンごとの時間管理で保持する。
+    PRNG prng;
 
     // optionsのそれぞれの値
     TimePoint minimum_thinking_time;

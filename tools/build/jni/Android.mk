@@ -42,8 +42,7 @@ CPPFLAGS := -DTARGET_ARCH="$(TARGET_ARCH_ABI)"
 # example: EVAL_NNUE_K_P_256x2_32_32
 # $ ndk-build YANEURAOU_EDITION=YANEURAOU_ENGINE_NNUE_KP256
 
-# example: MATE_ENGINE (tanuki_MATE)
-# $ ndk-build YANEURAOU_EDITION=MATE_ENGINE
+# $ ndk-build YANEURAOU_EDITION=YANEURAOU_MATE_ENGINE
 
 YANEURAOU_EDITION := YANEURAOU_ENGINE_NNUE
 #YANEURAOU_EDITION := YANEURAOU_ENGINE_NNUE_HALFKP_VM_256X2_32_32
@@ -52,7 +51,7 @@ YANEURAOU_EDITION := YANEURAOU_ENGINE_NNUE
 #YANEURAOU_EDITION := YANEURAOU_ENGINE_KPPT
 #YANEURAOU_EDITION := YANEURAOU_ENGINE_KPP_KKPT
 #YANEURAOU_EDITION := YANEURAOU_ENGINE_MATERIAL
-#YANEURAOU_EDITION := MATE_ENGINE
+#YANEURAOU_EDITION := YANEURAOU_MATE_ENGINE
 #YANEURAOU_EDITION := USER_ENGINE
 
 # エンジンの表示名 (engine displayname)
@@ -73,7 +72,7 @@ EXTRA_CPPFLAGS =
 # cf.【連載】評価関数を作ってみよう！その1 : http://yaneuraou.yaneu.com/2020/11/17/make-evaluate-function/
 MATERIAL_LEVEL = 1
 
-# NNUE評価関数を実行ファイルに内蔵する。 `eval/nnue/embedded_nnue.cpp` が別途必要。
+# NNUE評価関数を実行ファイルに内蔵する。 `nnue/embedded_nnue.cpp` が別途必要。
 EVAL_EMBEDDING = OFF
 # EVAL_EMBEDDING = ON
 
@@ -115,7 +114,7 @@ ifeq ($(findstring YANEURAOU_ENGINE_NNUE,$(YANEURAOU_EDITION)),YANEURAOU_ENGINE_
       CPPFLAGS += -DEVAL_NNUE_HALFKPE9
     endif
   endif
-  ifeq ($(YANEURAOU_EDITION),YANEURAOU_ENGINE_NNUE_HALFKPE9)
+  ifeq ($(YANEURAOU_EDITION),YANEURAOU_ENGINE_NNUE_HALFKP_VM_256X2_32_32)
     ENGINE_NAME := YaneuraOu_NNUE_HALFKP_VM
     CPPFLAGS += -DEVAL_NNUE_HALFKP_VM_256X2_32_32
   else
@@ -131,18 +130,13 @@ ifeq ($(YANEURAOU_EDITION),YANEURAOU_MATE_ENGINE)
   ENGINE_NAME := YaneuraOu_MATE
 endif
 
-ifeq ($(YANEURAOU_EDITION),TANUKI_MATE_ENGINE)
-  CPPFLAGS += -DUSE_MAKEFILE -DTANUKI_MATE_ENGINE
-  ENGINE_NAME := tanuki_MATE
-endif
-
 ifeq ($(YANEURAOU_EDITION),USER_ENGINE)
   CPPFLAGS += -DUSE_MAKEFILE -DUSER_ENGINE
   ENGINE_NAME := YaneuraOu_USER
 endif
 
 ifeq ($(TARGET_ARCH_ABI),arm64-v8a)
-  CPPFLAGS += -DIS_64BIT -DUSE_NEON -mfpu=neon
+  CPPFLAGS += -DIS_64BIT -DUSE_NEON
   LOCAL_ARM_NEON := true
 endif
 
@@ -162,6 +156,7 @@ endif
 LOCAL_SRC_FILES := \
   ../../../source/main.cpp                                                   \
   ../../../source/types.cpp                                                  \
+  ../../../source/attacks.cpp                                                \
   ../../../source/bitboard.cpp                                               \
   ../../../source/misc.cpp                                                   \
   ../../../source/movegen.cpp                                                \
@@ -174,13 +169,13 @@ LOCAL_SRC_FILES := \
   ../../../source/timeman.cpp                                                \
   ../../../source/memory.cpp                                                 \
   ../../../source/engine.cpp                                                 \
-  ../../../source/search.cpp                                                 \
   ../../../source/score.cpp                                                  \
   ../../../source/benchmark.cpp                                              \
   ../../../source/tune.cpp                                                   \
   ../../../source/book/apery_book.cpp                                        \
   ../../../source/book/book.cpp                                              \
   ../../../source/extra/bitop.cpp                                            \
+  ../../../source/extra/generic_thread.cpp                                   \
   ../../../source/extra/tools.cpp                                            \
   ../../../source/extra/system_io.cpp                                        \
   ../../../source/extra/parser.cpp                                           \
@@ -190,14 +185,12 @@ LOCAL_SRC_FILES := \
   ../../../source/mate/mate1ply_without_effect.cpp                           \
   ../../../source/mate/mate1ply_with_effect.cpp                              \
   ../../../source/mate/mate_solver.cpp                                       \
-  ../../../source/eval/evaluate_bona_piece.cpp                               \
-  ../../../source/eval/evaluate.cpp                                          \
-  ../../../source/eval/evaluate_io.cpp                                       \
-  ../../../source/eval/evaluate_mir_inv_tools.cpp                            \
+  ../../../source/evaluate.cpp                                          \
   ../../../source/eval/material/evaluate_material.cpp                        \
   ../../../source/testcmd/mate_test_cmd.cpp                                  \
   ../../../source/testcmd/normal_test_cmd.cpp                                \
   ../../../source/testcmd/unit_test.cpp                                      \
+  ../../../source/testcmd/position_test.cpp                                  \
   ../../../source/book/makebook.cpp                                          \
   ../../../source/book/makebook2025.cpp
 
@@ -205,6 +198,8 @@ LOCAL_SRC_FILES := \
 ifeq ($(YANEURAOU_EDITION),YANEURAOU_ENGINE_KPPT)
 LOCAL_SRC_FILES += \
   ../../../source/eval/kppt/evaluate_kppt.cpp                                \
+  ../../../source/engine/yaneuraou-engine/yaneuraou-engine.cpp \
+  ../../../source/engine/yaneuraou-engine/qsearch_psv.cpp \
   ../../../source/engine/yaneuraou-engine/yaneuraou-search.cpp
 endif
 
@@ -212,11 +207,15 @@ ifeq ($(YANEURAOU_EDITION),YANEURAOU_ENGINE_KPP_KKPT)
 LOCAL_SRC_FILES += \
   ../../../source/eval/kppt/evaluate_kppt.cpp                                \
   ../../../source/eval/kpp_kkpt/evaluate_kpp_kkpt.cpp                        \
+  ../../../source/engine/yaneuraou-engine/yaneuraou-engine.cpp \
+  ../../../source/engine/yaneuraou-engine/qsearch_psv.cpp \
   ../../../source/engine/yaneuraou-engine/yaneuraou-search.cpp
 endif
 
 ifeq ($(YANEURAOU_EDITION),YANEURAOU_ENGINE_MATERIAL)
 LOCAL_SRC_FILES += \
+  ../../../source/engine/yaneuraou-engine/yaneuraou-engine.cpp \
+  ../../../source/engine/yaneuraou-engine/qsearch_psv.cpp \
   ../../../source/engine/yaneuraou-engine/yaneuraou-search.cpp
 
 CPPFLAGS += -DMATERIAL_LEVEL=$(MATERIAL_LEVEL)
@@ -224,30 +223,28 @@ endif
 
 ifeq ($(findstring YANEURAOU_ENGINE_NNUE,$(YANEURAOU_EDITION)),YANEURAOU_ENGINE_NNUE)
 LOCAL_SRC_FILES += \
-  ../../../source/eval/nnue/evaluate_nnue.cpp                                \
-  ../../../source/eval/nnue/nnue_test_command.cpp                            \
-  ../../../source/eval/nnue/features/k.cpp                                   \
-  ../../../source/eval/nnue/features/p.cpp                                   \
-  ../../../source/eval/nnue/features/half_kp.cpp                             \
-  ../../../source/eval/nnue/features/half_kp_vm.cpp                          \
-  ../../../source/eval/nnue/features/half_relative_kp.cpp                    \
-  ../../../source/eval/nnue/features/half_kpe9.cpp                           \
-  ../../../source/eval/nnue/features/pe9.cpp                                 \
+  ../../../source/nnue/network.cpp                                \
+  ../../../source/nnue/nnue_test_command.cpp                            \
+  ../../../source/nnue/features/k.cpp                                   \
+  ../../../source/nnue/features/p.cpp                                   \
+  ../../../source/nnue/features/half_kp.cpp                             \
+  ../../../source/nnue/features/half_kp_vm.cpp                          \
+  ../../../source/nnue/features/half_relative_kp.cpp                    \
+  ../../../source/nnue/features/half_kpe9.cpp                           \
+  ../../../source/nnue/features/pe9.cpp                                 \
+  ../../../source/engine/yaneuraou-engine/yaneuraou-engine.cpp \
+  ../../../source/engine/yaneuraou-engine/qsearch_psv.cpp \
   ../../../source/engine/yaneuraou-engine/yaneuraou-search.cpp
 	ifeq ($(EVAL_EMBEDDING),ON)
 		LOCAL_SRC_FILES += \
-			../../../source/eval/nnue/embedded_nnue.cpp
+			../../../source/nnue/embedded_nnue.cpp
 		CPPFLAGS += -DEVAL_EMBEDDING
 	endif
 endif
 
-ifeq ($(YANEURAOU_EDITION),TANUKI_MATE_ENGINE)
-LOCAL_SRC_FILES += \
-  ../../../source/engine/tanuki-mate-engine/tanuki-mate-search.cpp
-endif
-
 ifeq ($(YANEURAOU_EDITION),YANEURAOU_MATE_ENGINE)
 LOCAL_SRC_FILES += \
+  ../../../source/mate/gps_dfpn/osl_arena_map.cpp \
   ../../../source/engine/yaneuraou-mate-engine/yaneuraou-mate-search.cpp
 endif
 

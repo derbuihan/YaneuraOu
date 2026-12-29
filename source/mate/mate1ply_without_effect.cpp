@@ -1,5 +1,4 @@
 ﻿#include "mate.h"
-#include "../misc.h"
 
 #if defined(USE_MATE_1PLY) && !defined(LONG_EFFECT_LIBRARY)
 
@@ -12,6 +11,8 @@
 #include "../position.h"
 
 namespace YaneuraOu {
+
+using namespace Attacks;
 
 //#include <iostream>
 //using std::cout;
@@ -110,14 +111,14 @@ namespace {
 						bb = pawnEffect(~c, sq) & ~enemyBB;
 						if (!bb)
 							break;
-						to = bb.pop();
+						to = bb.pop_lsb();
 						bb = pawnEffect(~c, to);
 						break;
 
 					case PIECE_TYPE_CHECK_PAWN_WITH_PRO:
 
 						bb = goldEffect(~c, sq) & enemy_field(c);
-						bb = pawnBbEffect(~c, bb);
+						bb = pawn_attacks_bb(~c, bb);
 						break;
 
 					case PIECE_TYPE_CHECK_LANCE:
@@ -141,14 +142,14 @@ namespace {
 						tmp = knightEffect(~c, sq);
 						while (tmp)
 						{
-							to = tmp.pop();
+							to = tmp.pop_lsb();
 							bb |= knightEffect(~c, to);
 						}
 						// 成って王手(金)になる移動元
 						tmp = goldEffect(~c, sq) & enemyBB;
 						while (tmp)
 						{
-							to = tmp.pop();
+							to = tmp.pop_lsb();
 							bb |= knightEffect(~c, to);
 						}
 						break;
@@ -159,14 +160,14 @@ namespace {
 						tmp = silverEffect(~c, sq);
 						while (tmp)
 						{
-							to = tmp.pop();
+							to = tmp.pop_lsb();
 							bb |= silverEffect(~c, to);
 						}
 						// 成って王手の場合、敵玉から金の銀にある駒
 						tmp = goldEffect(~c, sq) & enemyBB;
 						while (tmp)
 						{
-							to = tmp.pop();
+							to = tmp.pop_lsb();
 							bb |= silverEffect(~c, to);
 						}
 						// あと4段目の玉に3段目から成っての王手。玉のひとつ下の升とその斜めおよび、
@@ -198,7 +199,7 @@ namespace {
 						tmp = goldEffect(~c, sq);
 						while (tmp)
 						{
-							to = tmp.pop();
+							to = tmp.pop_lsb();
 							bb |= goldEffect(~c, to);
 						}
 						break;
@@ -220,7 +221,7 @@ namespace {
 							| CHECK_CAND_BB[sq][PIECE_TYPE_CHECK_PAWN_WITH_PRO][c];
 						break;
 					}
-					bb &= ~Bitboard(sq); // sqの地点邪魔なので消しておく。
+					bb &= ~square_bb(sq); // sqの地点邪魔なので消しておく。
 					CHECK_CAND_BB[sq][p][c] = bb;
 				}
 
@@ -238,7 +239,7 @@ namespace {
 						// これ用意するほどでもないんだな
 						// 一応、用意するコード書いておくか..
 						bb = kingEffect(sq);
-						bb = pawnBbEffect(c, bb);
+						bb = pawn_attacks_bb(c, bb);
 						// →　このシフトでp[0]の63bit目に来るとまずいので..
 						bb &= Bitboard(1); // Bitboard(1)でand取っておく。
 						break;
@@ -257,7 +258,7 @@ namespace {
 						tmp = kingEffect(sq);
 						while (tmp)
 						{
-							to = tmp.pop();
+							to = tmp.pop_lsb();
 							bb |= knightEffect(~c, to);
 						}
 						break;
@@ -267,7 +268,7 @@ namespace {
 						tmp = kingEffect(sq);
 						while (tmp)
 						{
-							to = tmp.pop();
+							to = tmp.pop_lsb();
 							bb |= silverEffect(~c, to);
 						}
 						break;
@@ -277,7 +278,7 @@ namespace {
 						tmp = kingEffect(sq);
 						while (tmp)
 						{
-							to = tmp.pop();
+							to = tmp.pop_lsb();
 							bb |= goldEffect(~c, to);
 						}
 						break;
@@ -287,7 +288,7 @@ namespace {
 						tmp = kingEffect(sq);
 						while (tmp)
 						{
-							to = tmp.pop();
+							to = tmp.pop_lsb();
 							bb |= bishopStepEffect(to);
 						}
 						break;
@@ -297,7 +298,7 @@ namespace {
 						tmp = kingEffect(sq);
 						while (tmp)
 						{
-							to = tmp.pop();
+							to = tmp.pop_lsb();
 							bb |= rookStepEffect(to);
 						}
 						break;
@@ -308,7 +309,7 @@ namespace {
 						tmp = kingEffect(sq);
 						while (tmp)
 						{
-							to = tmp.pop();
+							to = tmp.pop_lsb();
 							bb |= kingEffect(to);
 						}
 						break;
@@ -318,7 +319,7 @@ namespace {
 						sf_unreachable();
 					}
 
-					bb &= ~Bitboard(sq); // sqの地点邪魔なので消しておく。
+					bb &= ~square_bb(sq); // sqの地点邪魔なので消しておく。
 										 // CHECK_CAND_BBとは並び順を変えたので注意。
 					CHECK_AROUND_BB[sq][p - 1][c] = bb;
 				}
@@ -351,37 +352,98 @@ namespace {
 	}
 
 	// 桂馬が次に成れる移動元の表現のために必要となるので用意。
-	const Bitboard RANK3_5BB = RANK3_BB | RANK4_BB | RANK5_BB;
-	const Bitboard RANK5_7BB = RANK5_BB | RANK6_BB | RANK7_BB;
+	const Bitboard RANK3_5BB = Rank3BB | Rank4BB | Rank5BB;
+	const Bitboard RANK5_7BB = Rank5BB | Rank6BB | Rank7BB;
 
 	//
-	//　以下、本当ならPositionに用意すべきヘルパ関数
+	// 以下は1手詰め判定の内部で使う補助関数
 	//
+
+    // 駒を除去・移動したと仮定する、将棋の1手詰め専用のピン判定。
+    // StockfishのPosition APIには対応する操作がないため、この実装ファイル内の補助関数とする。
+// ピンされているc側の駒。下手な方向に移動させるとc側の玉が素抜かれる。
+// avoidで指定されている遠方駒は除外して、pinされている駒のbitboardを得る。
+template<Color C>
+Bitboard pinned_pieces(const Position& pos, Square avoid) {
+
+	Bitboard b, pinners, result = Bitboard(ZERO);
+    Square   ksq = pos.square<KING>(C);
+
+    // andnotで盤上の駒から直接除外する。反転を全81升へ制限するマスクは不要。
+    const Bitboard removed = square_bb(avoid);
+
+	pinners = (
+		(  pos.pieces(ROOK_DRAGON)   & Attacks::rookStepEffect    (ksq))
+		| (pos.pieces(BISHOP_HORSE)  & Attacks::bishopStepEffect  (ksq))
+		| (pos.pieces(LANCE)         & Attacks::lanceStepEffect<C>(ksq)))
+                & pos.pieces(~C);
+    pinners = removed.andnot(pinners);
+
+    const Bitboard occupancy = removed.andnot(pos.pieces());
+	while (pinners)
+	{
+		b = Attacks::between_exclusive_bb(ksq, pinners.pop_lsb()) & occupancy;
+		if (!b.more_than_one())
+            result |= b & pos.pieces(C);
+	}
+	return result;
+
+}
+
+// ピンされているc側の駒。下手な方向に移動させるとc側の玉が素抜かれる。
+// fromからtoに駒が移動したものと仮定して、pinを得る
+template<Color C>
+Bitboard pinned_pieces(const Position& pos, Square from, Square to) {
+
+	Bitboard b, pinners, result = Bitboard(ZERO);
+    Square   ksq = pos.square<KING>(C);
+
+    // andnotで盤上の駒から直接除外する。反転を全81升へ制限するマスクは不要。
+    const Bitboard removed = square_bb(from);
+
+	pinners = (
+		(  pos.pieces(ROOK_DRAGON)  & Attacks::rookStepEffect    (ksq))
+		| (pos.pieces(BISHOP_HORSE) & Attacks::bishopStepEffect  (ksq))
+		| (pos.pieces(LANCE)        & Attacks::lanceStepEffect<C>(ksq)))
+            & pos.pieces(~C);
+    pinners = removed.andnot(pinners);
+
+	// fromからは消えて、toの地点に駒が現れているものとして
+	Bitboard new_pieces = removed.andnot(pos.pieces()) | to;
+	while (pinners)
+	{
+		b = Attacks::between_exclusive_bb(ksq, pinners.pop_lsb()) & new_pieces;
+		if (!b.more_than_one())
+			result |= b & pos.pieces(C);
+	}
+	return result;
+
+}
 
 	// 上の関数群とは異なる。UsのSliderの利きを列挙する。
-	// avoid升にいる駒の利きは除外される。
+	// slideで指定された占有状態で計算し、利きを出す駒そのものは除外しない。
 	template <Color Us>
 	Bitboard AttacksSlider(const Position& pos, const Bitboard& slide)
 	{
 		Bitboard bb, sum(ZERO);
 		Square from;
 
-		bb = pos.pieces<Us, LANCE>();
+		bb = pos.pieces(Us, LANCE);
 		while (bb)
 		{
-			from = bb.pop();
+			from = bb.pop_lsb();
 			sum |= lanceEffect<Us>( from, slide);
 		}
-		bb = pos.pieces<Us, BISHOP_HORSE>();
+		bb = pos.pieces(Us, BISHOP_HORSE);
 		while (bb)
 		{
-			from = bb.pop();
+			from = bb.pop_lsb();
 			sum |= bishopEffect(from, slide);
 		}
-		bb = pos.pieces<Us, ROOK_DRAGON>();
+		bb = pos.pieces(Us, ROOK_DRAGON);
 		while (bb)
 		{
-			from = bb.pop();
+			from = bb.pop_lsb();
 			sum |= rookEffect(from, slide);
 		}
 		return sum;
@@ -393,25 +455,25 @@ namespace {
 	Bitboard AttacksSlider(const Position& pos, Square avoid_from, const Bitboard& occ)
 	{
 		Bitboard bb, sum(ZERO);
-		Bitboard avoid_bb = ~Bitboard(avoid_from);
+		Bitboard avoid_bb = ~square_bb(avoid_from);
 		Square from;
 
-		bb = pos.pieces<Us, LANCE>() & avoid_bb;
+		bb = pos.pieces(Us, LANCE) & avoid_bb;
 		while (bb)
 		{
-			from = bb.pop();
+			from = bb.pop_lsb();
 			sum |= lanceEffect<Us>( from, occ);
 		}
-		bb = pos.pieces<Us, BISHOP_HORSE>() & avoid_bb;
+		bb = pos.pieces(Us, BISHOP_HORSE) & avoid_bb;
 		while (bb)
 		{
-			from = bb.pop();
+			from = bb.pop_lsb();
 			sum |= bishopEffect(from, occ);
 		}
-		bb = pos.pieces<Us, ROOK_DRAGON>() & avoid_bb;
+		bb = pos.pieces(Us, ROOK_DRAGON) & avoid_bb;
 		while (bb)
 		{
-			from = bb.pop();
+			from = bb.pop_lsb();
 			sum |= rookEffect(from, occ);
 		}
 		return sum;
@@ -427,31 +489,31 @@ namespace {
 		Bitboard bb;
 
 		// 歩は普通でいい
-		Bitboard sum = pawnBbEffect<Them>(pos.pieces<Them>(PAWN));
+		Bitboard sum = pawn_attacks_bb<Them>(pos.pieces(Them, PAWN));
 
 		// ほとんどのケースにおいて候補になる駒はなく、whileで回らずに抜けると期待している。
-		bb = pos.pieces<Them,KNIGHT>() & check_around_bb<Them>(KNIGHT, sq_king);
+		bb = pos.pieces(Them,KNIGHT) & check_around_bb<Them>(KNIGHT, sq_king);
 		while (bb)
 		{
-			from = bb.pop();
+			from = bb.pop_lsb();
 			sum |= knightEffect<Them>(from);
 		}
-		bb = pos.pieces<Them,SILVER>() & check_around_bb<Them>(SILVER, sq_king);
+		bb = pos.pieces(Them,SILVER) & check_around_bb<Them>(SILVER, sq_king);
 		while (bb)
 		{
-			from = bb.pop();
+			from = bb.pop_lsb();
 			sum |= silverEffect<Them>(from);
 		}
-		bb = pos.pieces<Them,GOLDS>() & check_around_bb<Them>(GOLD, sq_king);
+		bb = pos.pieces(Them,GOLDS) & check_around_bb<Them>(GOLD, sq_king);
 		while (bb)
 		{
-			from = bb.pop();
+			from = bb.pop_lsb();
 			sum |= goldEffect<Them>(from);
 		}
-		bb = pos.pieces<Them,HDK>() & check_around_bb<Them>(KING, sq_king);
+		bb = pos.pieces(Them,HDK) & check_around_bb<Them>(KING, sq_king);
 		while (bb)
 		{
-			from = bb.pop();
+			from = bb.pop_lsb();
 			sum |= kingEffect(from);
 		}
 		return sum;
@@ -468,22 +530,22 @@ namespace {
 		Bitboard bb;
 		Bitboard sum(ZERO);
 
-		bb = pos.pieces<Them,LANCE>() & check_around_bb<Them>(LANCE, sq_king);
+		bb = pos.pieces(Them,LANCE) & check_around_bb<Them>(LANCE, sq_king);
 		while (bb)
 		{
-			from = bb.pop();
+			from = bb.pop_lsb();
 			sum |= lanceEffect<Them>( from, pos.pieces());
 		}
-		bb = pos.pieces<Them,BISHOP_HORSE>() & check_around_bb<Them>(BISHOP, sq_king);
+		bb = pos.pieces(Them,BISHOP_HORSE) & check_around_bb<Them>(BISHOP, sq_king);
 		while (bb)
 		{
-			from = bb.pop();
+			from = bb.pop_lsb();
 			sum |= bishopEffect(from, pos.pieces());
 		}
-		bb = pos.pieces<Them,ROOK_DRAGON>() & check_around_bb<Them>(ROOK, sq_king);
+		bb = pos.pieces(Them,ROOK_DRAGON) & check_around_bb<Them>(ROOK, sq_king);
 		while (bb)
 		{
-			from = bb.pop();
+			from = bb.pop_lsb();
 			sum |= rookEffect(from, pos.pieces());
 		}
 		return sum;
@@ -495,35 +557,35 @@ namespace {
 		Square sq_king = pos.square<KING>(Us);
 		constexpr Color Them = ~Us;
 		Bitboard bb;
-		Bitboard avoid_bb = ~Bitboard(avoid_from);
+		Bitboard avoid_bb = ~square_bb(avoid_from);
 		Square from;
 
 		// 歩は普通でいい
-		Bitboard sum = pawnBbEffect<Them>(pos.pieces<Them,PAWN>());
+		Bitboard sum = pawn_attacks_bb<Them>(pos.pieces(Them,PAWN));
 
 		// ほとんどのケースにおいて候補になる駒はなく、whileで回らずに抜けると期待している。
-		bb = pos.pieces<Them,KNIGHT>() & check_around_bb<Them>(KNIGHT, sq_king) & avoid_bb;
+		bb = pos.pieces(Them,KNIGHT) & check_around_bb<Them>(KNIGHT, sq_king) & avoid_bb;
 		while (bb)
 		{
-			from = bb.pop();
+			from = bb.pop_lsb();
 			sum |= knightEffect<Them>(from);
 		}
-		bb = pos.pieces<Them,SILVER>() & check_around_bb<Them>(SILVER, sq_king) & avoid_bb;
+		bb = pos.pieces(Them,SILVER) & check_around_bb<Them>(SILVER, sq_king) & avoid_bb;
 		while (bb)
 		{
-			from = bb.pop();
+			from = bb.pop_lsb();
 			sum |= silverEffect<Them>(from);
 		}
-		bb = pos.pieces<Them,GOLDS>() & check_around_bb<Them>(GOLD, sq_king) & avoid_bb;
+		bb = pos.pieces(Them,GOLDS) & check_around_bb<Them>(GOLD, sq_king) & avoid_bb;
 		while (bb)
 		{
-			from = bb.pop();
+			from = bb.pop_lsb();
 			sum |= goldEffect<Them>(from);
 		}
-		bb = pos.pieces<Them,HDK>() & check_around_bb<Them>(KING, sq_king) & avoid_bb;
+		bb = pos.pieces(Them,HDK) & check_around_bb<Them>(KING, sq_king) & avoid_bb;
 		while (bb)
 		{
-			from = bb.pop();
+			from = bb.pop_lsb();
 			sum |= kingEffect(from);
 		}
 		return sum;
@@ -547,7 +609,7 @@ namespace {
 	inline bool can_pawn_drop(const Position& pos, Square sq)
 	{
 		// 歩を持っていて、二歩ではない。
-		return hand_count(pos.hand_of<Us>(), PAWN) > 0 && !((pos.pieces<Us,PAWN>() & FILE_BB[file_of(sq)]));
+		return hand_count(pos.hand_of(Us), PAWN) > 0 && !((pos.pieces(Us,PAWN) & file_bb(sq)));
 	}
 
 }
@@ -577,7 +639,7 @@ namespace {
 
 		while (bb)
 		{
-			Square escape = bb.pop();
+			Square escape = bb.pop_lsb();
 
 			if (!pos.attackers_to<~Us>(escape, slide))
 				return true;
@@ -607,9 +669,9 @@ namespace {
 
 		while (bb)
 		{
-			Square escape = bb.pop();
+			Square escape = bb.pop_lsb();
 
-			if (!(Bitboard(from).andnot(pos.attackers_to<~Us>(escape, slide) )))
+			if (!(square_bb(from).andnot(pos.attackers_to<~Us>(escape, slide) )))
 				// fromにある攻撃駒は移動済なのでこれは対象外。
 				return true;
 			// 何も破壊していないので即座に返って良い。
@@ -638,17 +700,17 @@ namespace {
 
 		// bb_avoid/*とto*/と自駒のないところから移動先を探す
 
-		// Bitboard bb = kingEffect(sq_king) & ~((bb_avoid /*| to*/ | pos.pieces<Us>()) & ~Bitboard(to));
-		Bitboard bb = ((bb_avoid /*| to*/ | pos.pieces<Us>()).andnot(Bitboard(to).andnot(kingEffect(sq_king))));
+		// Bitboard bb = kingEffect(sq_king) & ~((bb_avoid /*| to*/ | pos.pieces(Us)) & ~square_bb(to));
+		Bitboard bb = ((bb_avoid /*| to*/ | pos.pieces(Us)).andnot(square_bb(to).andnot(kingEffect(sq_king))));
 
 		// toには移動できるのだよ。pos.pieces(us)には玉側の駒がtoにあることがあって、これは取られるものとして
 		// 考える必要があるから、toを除外するコードが必要なのだよ。
 
 		while (bb)
 		{
-			Square escape = bb.pop();
+			Square escape = bb.pop_lsb();
 
-			if (!(Bitboard(from).andnot(pos.attackers_to<Them>(escape, slide))))
+			if (!(square_bb(from).andnot(pos.attackers_to<Them>(escape, slide))))
 				// fromにある攻撃駒は移動済なのでこれは対象外。
 				return true;
 			// 何も破壊していないので即座に返って良い。
@@ -661,21 +723,24 @@ namespace {
 	template <Color Us>
 	bool can_piece_capture(const Position& pos, Square to, const Bitboard& pinned, const Bitboard& slide)
 	{
-		Square sq_king = pos.square<KING>(Us);
-
 		// 玉以外の駒でこれが取れるのか？(toの地点には敵の利きがある or 届かないので玉では取れないものとする)
 		Bitboard sum = pos.pieces(KING).andnot(pos.attackers_to<Us>(to, slide));
-		while (sum)
-		{
-			Square from = sum.pop();
+        if (!sum)
+            return false;
 
-			// fromからtoに移動させて素抜きに合わないならばこれをもって良し。
-			if (!pinned
-				|| !(pinned & from)
-				|| aligned(from, to, sq_king)
-				)
-				return true;
-		}
+        // ピンされていない捕獲駒があれば、升番号を取り出さずに捕獲可能と判定できる。
+        if (pinned.andnot(sum))
+            return true;
+
+        // ここに残る捕獲駒はすべてピンされている。玉の位置と方向はこの経路だけで調べる。
+        const Square sq_king = pos.square<KING>(Us);
+        do
+        {
+            Square from = sum.pop_lsb();
+            // ピンの方向に沿って動けるなら、素抜きにならず捕獲できる。
+            if (aligned(from, to, sq_king))
+                return true;
+        } while (sum);
 
 		return false;
 	}
@@ -690,10 +755,10 @@ namespace {
 		Square sq_king = pos.square<KING>(Us);
 
 		// 玉以外の駒でこれが取れるのか？(toの地点には敵の利きがあるので玉では取れないものとする)
-		Bitboard sum = (pos.pieces(KING) | Bitboard(avoid)).andnot(pos.attackers_to<Us>(to, slide));
+		Bitboard sum = (pos.pieces(KING) | square_bb(avoid)).andnot(pos.attackers_to<Us>(to, slide));
 		while (sum)
 		{
-			Square from = sum.pop();
+			Square from = sum.pop_lsb();
 
 			// fromからtoに移動させて素抜きに合わないならばこれをもって良し。
 			if (!pinned
@@ -719,7 +784,7 @@ namespace Mate {
 
 	// 1手で詰むならばその指し手を返す。なければMOVE_NONEを返す
 	template <Color Us>
-	Move mate_1ply_imp(const Position& pos)
+	SYSV_ABI Move mate_1ply_imp(const Position& pos)
 	{
 		ASSERT_LV3(!pos.checkers());
 
@@ -730,7 +795,7 @@ namespace Mate {
         Bitboard dcCandidates = pos.blockers_for_king(Them) & pos.pieces(Us);
 
 		// 相手玉側のpinされている駒の列挙(相手玉側は、この駒を動かすと素抜きに遭う)
-        Bitboard pinned = pos.blockers_for_king<Them>() & pos.pieces(Them);
+        Bitboard pinned = pos.blockers_for_king(Them) & pos.pieces(Them);
 	
 		Square from, to;
 
@@ -745,8 +810,9 @@ namespace Mate {
 		// 攻撃範囲計算用
 		Bitboard bb_attacks;
 
-		Hand ourHand  = pos.hand_of<Us  >();
-		Hand themHand = pos.hand_of<Them>();
+		Hand ourHand  = pos.hand_of(Us);
+		// 無効化中の離し王手・両王手の実験コードで使用する。
+		[[maybe_unused]] Hand themHand = pos.hand_of(Them);
 
 		// 飛車を短く打つ場合
 		if (hand_count(ourHand, ROOK))
@@ -756,7 +822,7 @@ namespace Mate {
 
 			while (bb)
 			{
-				to = bb.pop();
+				to = bb.pop_lsb();
 				// toに対して自駒が利いてないと意味ない
 				if (!pos.attackers_to<Us>(to))
 					continue;
@@ -776,7 +842,7 @@ namespace Mate {
 			bb = pawnEffect<Them>(sq_king) & bb_drop;
 			if (bb)
 			{
-				to = bb.pop();
+				to = bb.pop_lsb();
 				if (pos.attackers_to<Us>(to))
 				{
 					bb_attacks = lanceStepEffect<Us>(to);
@@ -797,7 +863,7 @@ namespace Mate {
 
 			while (bb)
 			{
-				to = bb.pop();
+				to = bb.pop_lsb();
 				// toに対して自駒が利いてないと意味ない
 				if (!pos.attackers_to<Us>(to))
 					continue;
@@ -823,7 +889,7 @@ namespace Mate {
 
 			while (bb)
 			{
-				to = bb.pop();
+				to = bb.pop_lsb();
 				// toに対して自駒が利いてないと意味ない
 				if (!pos.attackers_to<Us>(to))
 					continue;
@@ -853,7 +919,7 @@ namespace Mate {
 			}
 			while (bb)
 			{
-				to = bb.pop();
+				to = bb.pop_lsb();
 				// toに対して自駒が利いてないと意味ない
 				if (!pos.attackers_to<Us>(to))
 					continue;
@@ -874,7 +940,7 @@ namespace Mate {
 
 			while (bb)
 			{
-				to = bb.pop();
+				to = bb.pop_lsb();
 				//      bb_attacks =knightEffect(Us, to);
 				// 桂馬はto以外は王が1手で移動できない場所なので求めるまでもない。
 
@@ -887,7 +953,7 @@ namespace Mate {
 #if 0
 		// 打ち歩による詰み(反則)
 		if (    hand_count(ourHand, PAWN)
-			&& !(pos.pieces<Us, PAWN>() & FILE_BB[file_of(sq_king)])   // can_pawn_drop<Us>(pos, sq_king)
+			&& !(pos.pieces(Us, PAWN) & file_bb(sq_king))   // can_pawn_drop<Us>(pos, sq_king)
 			&& !Search::LimitsType::encountered_drop_checkmate
 			)
 		{
@@ -914,7 +980,7 @@ namespace Mate {
 		Bitboard bb_check;
 
 		// 自分のpin駒
-        Bitboard our_pinned = pos.blockers_for_king<Us>() & pos.pieces(Us);
+        Bitboard our_pinned = pos.blockers_for_king(Us) & pos.pieces(Us);
 
 		// 自玉
         Square our_king = pos.square<KING>(Us);
@@ -923,7 +989,7 @@ namespace Mate {
         bb = pos.pieces(Us, DRAGON);
 		while (bb)
 		{
-			from = bb.pop();
+			from = bb.pop_lsb();
 			Bitboard slide = pos.pieces() ^ from;
 			bb_check = dragonEffect(from, slide) & bb_move & kingEffect(sq_king);
 			// 玉の8近傍への移動
@@ -937,13 +1003,13 @@ namespace Mate {
 			// 飛　龍　^金 　^王
 			// こういうケースがあるので龍自体を除去しないとおかしくなるな…。
 
-			Bitboard new_pin = pos.pinned_pieces<Them>(from);
+			Bitboard new_pin = pinned_pieces<Them>(pos, from);
 			// ここで調べるのは近接王手だけなのでpinが解除されることはないから移動先toによるpinの解除/増加はなく、
 			// 考慮しなくてよい。
 
 			while (bb_check)
 			{
-				to = bb_check.pop();
+				to = bb_check.pop_lsb();
 				// fromの駒以外のtoへの利きがあるかを調べる。
 				if (!(pos.attackers_to<Us>(to, slide) ^ from)) { continue; }
 
@@ -970,7 +1036,7 @@ namespace Mate {
 		bb = pos.pieces(Us, ROOK);
 		while (bb)
 		{
-			from = bb.pop();
+			from = bb.pop_lsb();
 			Bitboard slide = pos.pieces() ^ from;
 			bb_check = rookEffect(from, slide) & bb_move & kingEffect(sq_king);
 
@@ -983,11 +1049,11 @@ namespace Mate {
 			// 角
 			//   この場合、飛車を移動させて金があらたにpinに入るのか..
 
-			Bitboard new_pin = pos.pinned_pieces<Them>(from);
+			Bitboard new_pin = pinned_pieces<Them>(pos, from);
 
 			while (bb_check)
 			{
-				to = bb_check.pop();
+				to = bb_check.pop_lsb();
 				if (!(pos.attackers_to<Us>(to, slide) ^ from)) { continue; }
 
 				// 敵陣へ/から の移動であれば成りなので
@@ -1025,7 +1091,7 @@ namespace Mate {
 		bb = pos.pieces(Us, HORSE);
 		while (bb)
 		{
-			from = bb.pop();
+			from = bb.pop_lsb();
 			Bitboard slide = pos.pieces() ^ from;
 			bb_check = horseEffect(from, slide) & bb_move & kingEffect(sq_king);
 			// 玉の8近傍への移動
@@ -1044,11 +1110,11 @@ namespace Mate {
 			//      香
 			// こういう配置から斜めに馬が移動しての王手で金が新たにpinされる。
 
-			Bitboard new_pin = pos.pinned_pieces<Them>(from);
+			Bitboard new_pin = pinned_pieces<Them>(pos, from);
 
 			while (bb_check)
 			{
-				to = bb_check.pop();
+				to = bb_check.pop_lsb();
 				if (!(pos.attackers_to(Us, to, slide) ^ from)) { continue; }
 
 				// 王手になっていることは保証されている
@@ -1069,14 +1135,14 @@ namespace Mate {
 		bb = pos.pieces(Us, BISHOP);
 		while (bb)
 		{
-			from = bb.pop();
+			from = bb.pop_lsb();
 			Bitboard slide = pos.pieces() ^ from;
 			bb_check = bishopEffect(from, slide) & bb_move & kingEffect(sq_king);
-			Bitboard new_pin = pos.pinned_pieces<Them>(from);
+			Bitboard new_pin = pinned_pieces<Them>(pos, from);
 
 			while (bb_check)
 			{
-				to = bb_check.pop();
+				to = bb_check.pop_lsb();
 				if (!(pos.attackers_to<Us>(to, slide) ^ from)) { continue; }
 
 				// 敵陣へ/から の移動であれば成りなので
@@ -1106,7 +1172,7 @@ namespace Mate {
 
 		while (bb)
 		{
-			from = bb.pop();
+			from = bb.pop_lsb();
 			Bitboard slide = pos.pieces() ^ from;
 			bb_attacks = lanceEffect<Us>(from, slide);
 
@@ -1117,7 +1183,7 @@ namespace Mate {
 
 			while (bb_check)
 			{
-				to = bb_check.pop();
+				to = bb_check.pop_lsb();
 
 				if (canPromote(Us, to))
 					bb_attacks = goldEffect<Us>(to);
@@ -1140,7 +1206,7 @@ namespace Mate {
 
 				// 敵陣で不成りで串刺しにする王手も入れなきゃ..
 			LANCE_NO_PRO:;
-				if ((Us == BLACK ? RANK3_BB : RANK7_BB) & to)
+				if ((Us == BLACK ? Rank3BB : Rank7BB) & to)
 				{
 					bb_attacks = lanceStepEffect<Us>(to);
 					if (!(bb_attacks & sq_king)) { continue; }
@@ -1175,7 +1241,7 @@ namespace Mate {
 		if (hand_count(themHand, PAWN) == (int)themHand)
 		{
 			// 玉の8近傍の移動可能箇所の列挙
-			Bitboard bb_king_movable = pos.pieces<Them>().andnot(kingEffect(sq_king));
+			Bitboard bb_king_movable = pos.pieces(Them).andnot(kingEffect(sq_king));
 
 			// 玉周辺の利きを列挙。(これ、せっかく求めたならできればあとで使いまわしたいが…)
 			// これ王手のかかっていない局面で呼び出すことを想定しているので貫通でなくてもいいか。
@@ -1188,7 +1254,7 @@ namespace Mate {
 														 // 利きが正しく生成できているかのテスト
 														 //    sync_cout << aak << sync_endl;
 
-			int esc_count = escape_bb.pop_count();
+			int esc_count = escape_bb.popcount();
 			if (esc_count >= 4)
 				goto NEXT1; // 残念ながら退路がありすぎて話にならんかった。詰む可能性低いので調べなくていいや。
 							// 退路3個はまだ許せる…。としよう。
@@ -1204,15 +1270,15 @@ namespace Mate {
 			{
 				// countが2なので2回のpop()は保証される。
 				bb = escape_bb;
-				from = bb.pop();
-				to = bb.pop();
+				from = bb.pop_lsb();
+				to = bb.pop_lsb();
 				//      esc_align = aligned(from, to, sq_king);
 			}
 
 			while (bb2)
 			{
 				// 退路
-				Square one = bb2.pop();
+				Square one = bb2.pop_lsb();
 
 				// このあと
 				// 1. sq_kingのone側のもうひとつ先の升toにsq_kingに利く駒が打てて
@@ -1324,24 +1390,24 @@ namespace Mate {
 				{
 					// どこかtoの近くに飛車は落ちてないかね..
 					// 飛車を移動させた結果、oneに敵の利きが生じるかも知らんけど。
-					bool is_rook = rookStepEffect(to) & pos.pieces<Us, ROOK_DRAGON>();
-					bool is_dragon = kingEffect(to) & pos.pieces<Us, DRAGON>();
-					bool is_lance = (canLanceAttack) ? (lanceStepEffect<Them>(to) & pos.pieces<Us, LANCE>()) : false;
+					bool is_rook = rookStepEffect(to) & pos.pieces(Us, ROOK_DRAGON);
+					bool is_dragon = kingEffect(to) & pos.pieces(Us, DRAGON);
+					bool is_lance = (canLanceAttack) ? (lanceStepEffect<Them>(to) & pos.pieces(Us, LANCE)) : false;
 
 					if (is_rook || is_dragon || is_lance)
 					{
 						// 落ちてるっぽい。移動可能かどうか調べる。
 						bb = Bitboard(ZERO);
 						if (is_rook)
-							bb = rookEffect(to, pos.pieces()) & pos.pieces<Us, ROOK_DRAGON>();
+							bb = rookEffect(to, pos.pieces()) & pos.pieces(Us, ROOK_DRAGON);
 						if (is_dragon)
-							bb |= kingEffect(to) & pos.pieces<Us, DRAGON>();
+							bb |= kingEffect(to) & pos.pieces(Us, DRAGON);
 						if (is_lance)
-							bb |= lanceEffect<Them>(to, pos.pieces()) & pos.pieces<Us, LANCE>();
+							bb |= lanceEffect<Them>(to, pos.pieces()) & pos.pieces(Us, LANCE);
 
 						while (bb)
 						{
-							from = bb.pop();
+							from = bb.pop_lsb();
 							// fromからtoに移動させてこれで詰むかどうかテスト
 
 							// この指し手が合法でないといかん。
@@ -1377,7 +1443,7 @@ namespace Mate {
 							// aakns使わない実装にしよう..
 
 							if (!(kingEffect(sq_king)
-								& ~(pos.pieces<Them>() | AttacksAroundKingInAvoiding<Them>(pos, from, new_slide) | bb_attacks)))
+								& ~(pos.pieces(Them) | AttacksAroundKingInAvoiding<Them>(pos, from, new_slide) | bb_attacks)))
 							{
 								// これで詰みが確定した
 								PieceType pt = type_of(pos.piece_on(from));
@@ -1393,20 +1459,20 @@ namespace Mate {
 				else {
 					// 同じく角
 
-					bool is_bishop = bishopStepEffect(to) & pos.pieces<Us, BISHOP_HORSE>();
-					bool is_horse = kingEffect(to) & pos.pieces<Us, HORSE>();
+					bool is_bishop = bishopStepEffect(to) & pos.pieces(Us, BISHOP_HORSE);
+					bool is_horse = kingEffect(to) & pos.pieces(Us, HORSE);
 					if (is_bishop || is_horse)
 					{
 						// 落ちてるっぽい。移動可能かどうか調べる。
 						bb = Bitboard(ZERO);
 						if (is_bishop)
-							bb = bishopEffect(to, pos.pieces()) & pos.pieces<Us, BISHOP_HORSE>();
+							bb = bishopEffect(to, pos.pieces()) & pos.pieces(Us, BISHOP_HORSE);
 						if (is_horse)
-							bb |= kingEffect(to) & pos.pieces<Us, HORSE>();
+							bb |= kingEffect(to) & pos.pieces(Us, HORSE);
 
 						while (bb)
 						{
-							from = bb.pop();
+							from = bb.pop_lsb();
 							// fromからtoに移動させてこれで詰むかどうかテスト
 
 							// この指し手が合法でないといかん。
@@ -1432,7 +1498,7 @@ namespace Mate {
 							Bitboard new_slide = (pos.pieces() ^ from) | to;
 
 							if (!(kingEffect(sq_king)
-								&  ~(pos.pieces<Them>() | AttacksAroundKingInAvoiding<Them>(pos, from, new_slide) | queenStepEffect(to)
+								&  ~(pos.pieces(Them) | AttacksAroundKingInAvoiding<Them>(pos, from, new_slide) | queenStepEffect(to)
 									)))
 								// 貫通で考えておく
 							{
@@ -1465,18 +1531,18 @@ namespace Mate {
 		bb = check_cand_bb<Us>( PIECE_TYPE_CHECK_GOLD, sq_king)  & pos.pieces(Us, GOLDS);
 		while (bb)
 		{
-			from = bb.pop();
+			from = bb.pop_lsb();
 			bb_check = goldEffect<Us>(from) & bb_move & goldEffect<Them>(sq_king);
 			// 金は成りがないのでこれで100%王手。
 
 			if (!bb_check) { continue; }
 
 			Bitboard slide   = pos.pieces()          ^ from;
-			Bitboard new_pin = pos.pinned_pieces<Them>(from);
+			Bitboard new_pin = pinned_pieces<Them>(pos, from);
 
 			while (bb_check)
 			{
-				to = bb_check.pop();
+				to = bb_check.pop_lsb();
 				if (!(pos.attackers_to<Us>(to, slide) ^ from)) { continue; }
 				if (pos.discovered(from, to, our_king, our_pinned)) { continue; }
 				bb_attacks = goldEffect<Us>(to);
@@ -1493,17 +1559,17 @@ namespace Mate {
 		bb = check_cand_bb(Us, PIECE_TYPE_CHECK_SILVER, sq_king)  & pos.pieces(Us, SILVER);
 		while (bb)
 		{
-			from = bb.pop();
+			from = bb.pop_lsb();
 			bb_check = silverEffect<Us>(from) & bb_move & kingEffect(sq_king);
 			// 敵玉8近傍を移動先の候補とする。金+銀の王手なので…。
 			if (!bb_check) { continue; }
 
 			Bitboard slide   = pos.pieces()          ^ from;
-			Bitboard new_pin = pos.pinned_pieces<Them>(from);
+			Bitboard new_pin = pinned_pieces<Them>(pos, from);
 
 			while (bb_check)
 			{
-				to = bb_check.pop();
+				to = bb_check.pop_lsb();
 				bb_attacks = silverEffect<Us>(to);
 				// これで王手になってないと駄目
 				if (!(bb_attacks & sq_king)) { goto PRO_SILVER; }
@@ -1544,16 +1610,16 @@ namespace Mate {
 
 		while (bb)
 		{
-			from = bb.pop();
+			from = bb.pop_lsb();
 			bb_check = knightEffect<Us>(from) & bb_move;
 			if (!bb_check) { continue; }
 
 			Bitboard slide   = pos.pieces()          ^ from;
-			Bitboard new_pin = pos.pinned_pieces<Them>(from);
+			Bitboard new_pin = pinned_pieces<Them>(pos, from);
 
 			while (bb_check)
 			{
-				to = bb_check.pop();
+				to = bb_check.pop_lsb();
 				bb_attacks = knightEffect<Us>(to);
 				// 敵陣1,2段目からのStepAttackはBitboard(ZERO)相当なのでここへの不成りが生成されることはない
 				if (!(bb_attacks & sq_king)) { goto PRO_KNIGHT; }
@@ -1613,7 +1679,7 @@ namespace Mate {
 
 		while (bb)
 		{
-			from = bb.pop();
+			from = bb.pop_lsb();
 			to = from + (Us == BLACK ? SQ_U : SQ_D);
 			if (pos.piece_on(to) != NO_PIECE && color_of(pos.piece_on(to)) != Them) { continue; }
 			bb_attacks = goldEffect<Us>(to);
@@ -1643,7 +1709,7 @@ namespace Mate {
 
 			while (bb_candidates)
 			{
-				from = bb_candidates.pop();
+				from = bb_candidates.pop_lsb();
 				PieceType pt = type_of(pos.piece_on(from));
 				switch (pt)
 				{
@@ -1692,7 +1758,7 @@ namespace Mate {
 					bb = knightEffect(Us, from) &knightEffect(Them, sq_king) & bb_move;
 					while (bb)
 					{
-						to = bb.pop();
+						to = bb.pop_lsb();
 						if (aligned(from, to, sq_king)) { continue; }
 						bb_attacks = knightEffect(Us, to);
 						if (bb_attacks & sq_king) { continue; }
@@ -1705,7 +1771,7 @@ namespace Mate {
 					bb = knightEffect(Us, from) &goldEffect(Them, sq_king);
 					while (bb)
 					{
-						to = bb.pop();
+						to = bb.pop_lsb();
 						if (aligned(from, to, sq_king)) { continue; }
 						if (!(canPromote(Us, from, to))) { continue; }
 						bb_attacks = goldEffect(Us, to);
@@ -1726,7 +1792,7 @@ namespace Mate {
 					bb = silverEffect(Us, from) & silverEffect(Them, sq_king) & bb_move;;
 					while (bb)
 					{
-						to = bb.pop();
+						to = bb.pop_lsb();
 						if (aligned(from, to, sq_king)) { continue; }
 						bb_attacks = silverEffect(Us, to);
 						if (bb_attacks & sq_king) { continue; }
@@ -1739,7 +1805,7 @@ namespace Mate {
 					bb = silverEffect(Us, from) & goldEffect(Them, sq_king) & bb_move;;
 					while (bb)
 					{
-						to = bb.pop();
+						to = bb.pop_lsb();
 						if (aligned(from, to, sq_king)) { continue; }
 						if (!(canPromote(Us, from, to))) { continue; }
 						bb_attacks = goldEffect(Us, to);
@@ -1820,7 +1886,7 @@ namespace Mate {
 				// 候補はほとんどないはずだが。
 				while (bb)
 				{
-					to = bb.pop();
+					to = bb.pop_lsb();
 					bool promo = is_enemy_from || canPromote(Us, to);
 
 					// これ、開き王手になってないと駄目
@@ -1896,7 +1962,7 @@ namespace Mate {
 
 			while (bb)
 			{
-				from = bb.pop();
+				from = bb.pop_lsb();
 
 				// if (can_piece_capture(pos, Them, from, pinned, pos.pieces()))
 				//  continue;
@@ -1904,10 +1970,10 @@ namespace Mate {
 				// 遠方からの利きなら、その利きを遮断できるならその方向に移動させるだとか、いろいろありそうだが…。
 				// まあいいか…。判定が難しいしな。
 
-				Bitboard atk = pos.attackers_to(Them, from) & ~Bitboard(sq_king);
+				Bitboard atk = pos.attackers_to(Them, from) & ~square_bb(sq_king);
 				if (atk)
 				{
-					if (atk.pop_count() >= 2)
+					if (atk.popcount() >= 2)
 						continue; // 2つ以上利きがあるなら消せないわ
 
 								  // 1つしかないので、その場所への移動を中心に考えよう。そこは敵駒なのでbb_moveを見るまでもなく
@@ -1983,7 +2049,7 @@ namespace Mate {
 				Bitboard slide = pos.pieces() ^ from;
 				while (bb2)
 				{
-					to = bb2.pop();
+					to = bb2.pop_lsb();
 
 					// 開き王手になっていない。
 					if (aligned(from, to, sq_king))
@@ -2005,7 +2071,7 @@ namespace Mate {
 
 					Bitboard new_slide = slide | to;
 
-					Bitboard new_pinned = pos.pinned_pieces(Them, from, to);
+					Bitboard new_pinned = pinned_pieces<Them>(pos, from, to);
 
 					// fromの地点に駒が利いていないか。
 					// fromからtoに移動したときに、toの影になってfromの地点に利いていない場合を考慮しこう書く。

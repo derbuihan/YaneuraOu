@@ -19,67 +19,68 @@
 
 namespace YaneuraOu {
 
-// 文字列が(大文字小文字を無視して)一致すればtrueを返す比較operator。
+// 大文字・小文字を無視した辞書順でs1がs2より前ならtrueを返す。一致した場合はfalse。
 // UCIではオプションはcase insensitive(大文字・小文字の区別をしない)なのでcustom comparatorを用意する。
 // USIではここがプロトコル上どうなっているのかはわからないが、同様の処理にしておく。
 bool CaseInsensitiveLess::operator()(const std::string& s1, const std::string& s2) const {
 
-	return std::lexicographical_compare(
-		s1.begin(), s1.end(), s2.begin(), s2.end(),
-		[](unsigned char c1, unsigned char c2) { return std::tolower(c1) < std::tolower(c2); });
+    return std::lexicographical_compare(
+      s1.begin(), s1.end(), s2.begin(), s2.end(),
+      [](unsigned char c1, unsigned char c2) { return std::tolower(c1) < std::tolower(c2); });
 }
 
-// option項目が変更されてon_change() handlerが呼び出された時に
+// 受理した設定の適用でon_change() handlerが呼び出された時に
 // on_change()の返し値を引数にして呼び出されるhandlerを設定する。
 void OptionsMap::add_info_listener(InfoListener&& message_func) { info = std::move(message_func); }
 
 // USIのsetoptionコマンドのhandler
 void OptionsMap::setoption(std::istringstream& is) {
-	std::string token, name, value;
+    std::string token, name, value;
 
-	is >> token;  // Consume the "name" token
+    is >> token;  // Consume the "name" token
+    // "name"トークンを読み飛ばす。
 
-	// Read the option name (can contain spaces)
-	// オプション名を読む（空白を含む場合もある）。
-	while (is >> token && token != "value")
-		name += (name.empty() ? "" : " ") + token;
+    // Read the option name (can contain spaces)
+    // オプション名を読む（空白を含む場合もある）。
+    while (is >> token && token != "value")
+        name += (name.empty() ? "" : " ") + token;
 
-	// Read the option value (can contain spaces)
-	// オプション値を読む（空白を含む場合もある）。
-	while (is >> token)
-		value += (value.empty() ? "" : " ") + token;
+    // Read the option value (can contain spaces, which are significant in paths)
+    // パス中の連続した空白はそのまま残す。
+    std::getline(is >> std::ws, value);
+    value.erase(value.find_last_not_of(" \t\r") + 1);
 
-	if (options_map.count(name))
-		options_map[name] = value;
-	else
-		sync_cout << "No such option: " << name << sync_endl;
+    if (options_map.count(name))
+        options_map[name] = value;
+    else
+        sync_cout << "No such option: " << name << sync_endl;
 }
 
 // あるoption名に対応するOptionオブジェクトを取得する。
 // これはread onlyで、設定はここからしてはならない。
 const Option& OptionsMap::operator[](const std::string& name) const {
-	auto it = options_map.find(name);
+    auto it = options_map.find(name);
 #if STOCKFISH
-	assert(it != options_map.end());
+    assert(it != options_map.end());
 #else
-	if (it == options_map.end())
-	{
-		// Optionを生やす前に参照したのだと思うので、エラーメッセージを出力して終了する。
-		sync_cout << "Error : Options[" << name << "] , not found." << sync_endl;
-		Tools::exit();
-	}
+    if (it == options_map.end())
+    {
+        // Optionを生やす前に参照したのだと思うので、エラーメッセージを出力して終了する。
+        sync_cout << "Error : Options[" << name << "] , not found." << sync_endl;
+        Tools::exit();
+    }
 #endif
 
-	return it->second;
+    return it->second;
 }
 
 // Inits options and assigns idx in the correct printing order
 // オプションを初期化し、正しい表示順になるように idx を割り当てます
 
 void OptionsMap::add(const std::string& name, const Option& option) {
-	if (!options_map.count(name))
-	{
-		// 未追加なので追加してやる。
+    if (!options_map.count(name))
+    {
+        // 未追加なので追加してやる。
 
 #if STOCKFISH
         static usize insert_order = 0;
@@ -88,87 +89,88 @@ void OptionsMap::add(const std::string& name, const Option& option) {
         usize insert_order = options_map.size();
 #endif
 
-		options_map[name] = option;
+        options_map[name] = option;
 
-		options_map[name].parent = this;
-		options_map[name].idx = insert_order++;
-	}
-	else
-	{
-		// すでに追加されていたのでabort。
+        options_map[name].parent = this;
+        options_map[name].idx    = insert_order++;
+    }
+    else
+    {
+        // すでに追加されていたのでabort。
 
-		std::cerr << "Option \"" << name << "\" was already added!" << std::endl;
-		std::exit(EXIT_FAILURE);
-	}
+        std::cerr << "Option \"" << name << "\" was already added!" << std::endl;
+        std::exit(EXIT_FAILURE);
+    }
 }
 
 // 保持しているOptionのなかで、このoption_nameを持つものの数。
 usize OptionsMap::count(const std::string& name) const { return options_map.count(name); }
 
 Option::Option(const char* v, OnChange f) :
-	type("string"),
-	on_change(std::move(f)) {
-	defaultValue = currentValue = v;
+    type("string"),
+    on_change(std::move(f)) {
+    defaultValue = currentValue = v;
 }
 
 Option::Option(bool v, OnChange f) :
-	type("check"),
-	on_change(std::move(f)) {
-	defaultValue = currentValue = (v ? "true" : "false");
+    type("check"),
+    on_change(std::move(f)) {
+    defaultValue = currentValue = v ? "true" : "false";
 }
 
 Option::Option(OnChange f) :
-	type("button"),
-	on_change(std::move(f)) {}
+    type("button"),
+    on_change(std::move(f)) {}
 
 #if STOCKFISH
 Option::Option(int v, int minv, int maxv, OnChange f) :
 #else
 Option::Option(i64 v, i64 minv, i64 maxv, OnChange f) :
 #endif
-	type("spin"),
-	min(minv),
-	max(maxv),
-	on_change(std::move(f)) {
-	defaultValue = currentValue = std::to_string(v);
+    type("spin"),
+    min(minv),
+    max(maxv),
+    on_change(std::move(f)) {
+    defaultValue = currentValue = std::to_string(v);
 }
 
 #if STOCKFISH
 
 Option::Option(const char* v, const char* cur, OnChange f) :
-	type("combo"),
-	on_change(std::move(f)) {
-	defaultValue = v;
-	currentValue = cur;
+    type("combo"),
+    on_change(std::move(f)) {
+    defaultValue = v;
+    currentValue = cur;
 }
 #else
 
 // 🤔 Stockfishのcombo optionの設定、すごく使いにくいので定義しなおす。
 Option::Option(const std::vector<std::string>& list, const std::string& cur, OnChange f) :
-	type("combo"),
-	on_change(std::move(f)) {
+    type("combo"),
+    on_change(std::move(f)) {
 
-	// 単純なスペース区切りではなく、combo形式でdefaultValueを構築する。
-	//    {"A","B","C"}なるstd::vector<string>とcur = "B"から
-	//    "B var A var B var C"のような文字列を構築してdefaultValueに入れる必要がある。
+    // 単純なスペース区切りではなく、combo形式でdefaultValueを構築する。
+    //    {"A","B","C"}なるstd::vector<string>とcur = "B"から
+    //    "B var A var B var C"のような文字列を構築してdefaultValueに入れる必要がある。
     std::string s = cur;
-    for (auto l : list)
+    for (const auto& l : list)
         s += " var " + l;
     defaultValue = s;
-	currentValue = cur;
+    currentValue = cur;
 }
 #endif
 
 #if STOCKFISH
 Option::operator int() const {
+    assert(type == "check" || type == "spin");
 #else
 Option::operator i64() const {
+    ASSERT_LV1(type == "check" || type == "spin");
 #endif
-	ASSERT_LV1(type == "check" || type == "spin");
 #if STOCKFISH
-	return (type == "spin" ? std::stoi(currentValue) : currentValue == "true");
+    return type == "spin" ? std::stoi(currentValue) : currentValue == "true";
 #else
-	return (type == "spin" ? std::stoll(currentValue) : currentValue == "true");
+    return type == "spin" ? std::stoll(currentValue) : currentValue == "true";
 #endif
 }
 
@@ -176,13 +178,13 @@ Option::operator std::string() const {
 #if STOCKFISH
     assert(type == "string");
 #else
-	ASSERT_LV1(type == "string" || type == "combo");
+    ASSERT_LV1(type == "string" || type == "combo");
 #endif
-	return currentValue;
+    return currentValue;
 }
 
 bool Option::operator==(const char* s) const {
-	ASSERT_LV1(type == "combo");
+    ASSERT_LV1(type == "combo");
     return !CaseInsensitiveLess()(currentValue, s) && !CaseInsensitiveLess()(s, currentValue);
 }
 
@@ -226,42 +228,42 @@ Option& Option::assign(const std::string& v, bool& accepted) {
 #if STOCKFISH
     assert(!type.empty());
 #else
-	ASSERT_LV1(!type.empty());
+    ASSERT_LV1(!type.empty());
 
-	// fixedになっていれば代入をキャンセル
-	if (fixed)
-		return *this;
+    // fixedになっていれば代入をキャンセル
+    if (fixed)
+        return *this;
 #endif
 
-	// 範囲外なら設定せずに返る。
-	// "EvalDir"などでstringの場合は空の文字列を設定したいことがあるので"string"に対して空の文字チェックは行わない。
-	if ((type != "button" && type != "string" && v.empty())
-		|| (type == "check" && v != "true" && v != "false")
+    // 範囲外なら設定せずに返る。
+    // "EvalDir"などでstringの場合は空の文字列を設定したいことがあるので"string"に対して空の文字チェックは行わない。
+    if ((type != "button" && type != "string" && v.empty())
+        || (type == "check" && v != "true" && v != "false")
         || (type == "spin" && !value_in_range(v, min, max)))
-		return *this;
+        return *this;
 
-	if (type == "combo")
-	{
-		OptionsMap         comboMap;  // To have case insensitive compare
-									  // 📝 comboのvalueを小文字化して比較したいのでOptionsMapを流用する。
-		std::string        token;
-		std::istringstream ss(defaultValue);
-		// defaultValueにスペース区切りで書かれているのでこれをparseする。
+    if (type == "combo")
+    {
+        OptionsMap         comboMap;  // To have case insensitive compare
+                                      // 大文字と小文字を区別せずに比較するため、OptionsMapを流用する。
+        std::string        token;
+        std::istringstream ss(defaultValue);
+        // defaultValueにスペース区切りで書かれているのでこれをparseする。
 #if STOCKFISH
-		while (ss >> token)
-			comboMap.add(token, Option());
-		if (!comboMap.count(v) || v == "var")
-			// defaultValueのなかに見つからなかったのでリタイア
-			// "var"が見つかってもこれは見つかったことにはしない。
-			return *this;
+        while (ss >> token)
+            comboMap.add(token, Option());
+        if (!comboMap.count(v) || v == "var")
+            // defaultValueのなかに見つからなかったのでリタイア
+            // "var"が見つかってもこれは見つかったことにはしない。
+            return *this;
 #else
         while (ss >> token)
-			// 📝 USIではvarは複数回出てくることがある。そこでこの時点で除外する。
-			//     同じ値がdefulat値と選択肢との両方に出てくることもある。これも除外する。
+            // 📝 varは選択肢を区切る語なので、値の検証用マップから除外する。
+            //     同じ値がdefault値と選択肢との両方に出てくることもある。これも除外する。
             if (token != "var" && !comboMap.count(token))
                 comboMap.add(token, Option());
 
-		if (!comboMap.count(v))
+        if (!comboMap.count(v))
         {
             // defaultValueのなかに見つからなかったのでリタイア
             sync_cout << "info string Error! : combo value not found, value = `" << v
@@ -269,136 +271,71 @@ Option& Option::assign(const std::string& v, bool& accepted) {
             return *this;
         }
 #endif
-	}
+    }
 
-	if (type == "string")
-		currentValue = v == "<empty>" ? "" : v;
+    if (type == "string")
+        currentValue = v == "<empty>" ? "" : v;
 
-	// ボタン型は値を設定するものではなく、単なるトリガーボタン。
-	// ボタン型以外なら入力値をcurrentValueに反映させてやる。
-	else if (type != "button")
-		currentValue = v;
+    // ボタン型は値を設定するものではなく、単なるトリガーボタン。
+    // ボタン型以外なら入力値をcurrentValueに反映させてやる。
+    else if (type != "button")
+        currentValue = v;
 
-	// 適切な値の範囲であったので、
-	// ハンドラが設定されているならハンドラを呼びだす。
-	// 💡 値が変化したとは限らない。
-	if (on_change)
-	{
-		const auto ret = on_change(*this);
+    // 適切な値の範囲であったので、
+    // ハンドラが設定されているならハンドラを呼びだす。
+    // 💡 値が変化したとは限らない。
+    if (on_change)
+    {
+        const auto ret = on_change(*this);
 
-		if (ret && parent != nullptr && parent->info != nullptr)
-			parent->info(ret);
-	}
+        if (ret && parent != nullptr && parent->info != nullptr)
+            parent->info(ret);
+    }
 
 #if !STOCKFISH
     accepted = true;
 #endif
-	return *this;
+    return *this;
 }
 
 std::ostream& operator<<(std::ostream& os, const OptionsMap& om) {
-	// OptionsMapへの登録順に出力されてほしいので、idxを0から増やしていき、Option::idxが一致したものを表示していく。
-	for (usize idx = 0; idx < om.options_map.size(); ++idx)
-		for (const auto& it : om.options_map)
-			if (it.second.idx == idx)
-			{
-				const Option& o = it.second;
-				// 📝 先頭で改行しているので、必ず1行目が空行になる。
-				os << "\noption name " << it.first << " type " << o.type;
+    // OptionsMapへの登録順に出力されてほしいので、idxを0から増やしていき、Option::idxが一致したものを表示していく。
+    for (usize idx = 0; idx < om.options_map.size(); ++idx)
+        for (const auto& it : om.options_map)
+            if (it.second.idx == idx)
+            {
+                const Option& o = it.second;
+                // 📝 先頭で改行しているので、必ず1行目が空行になる。
+                os << "\noption name " << it.first << " type " << o.type;
 
-				if (o.type == "check" || o.type == "combo")
-					os << " default " << o.defaultValue;
+                if (o.type == "check" || o.type == "combo")
+                    os << " default " << o.defaultValue;
 
-				else if (o.type == "string")
-				{
-					std::string defaultValue = o.defaultValue.empty() ? "<empty>" : o.defaultValue;
-					os << " default " << defaultValue;
-				}
+                else if (o.type == "string")
+                {
+                    std::string defaultValue = o.defaultValue.empty() ? "<empty>" : o.defaultValue;
+                    os << " default " << defaultValue;
+                }
 
-				else if (o.type == "spin")
+                else if (o.type == "spin")
 #if STOCKFISH
                     os << " default " << stoi(o.defaultValue) << " min " << o.min << " max "
 #else
-					os << " default " << stoll(o.defaultValue) << " min " << o.min << " max "
+                    os << " default " << stoll(o.defaultValue) << " min " << o.min << " max "
 #endif
-					<< o.max;
+                    << o.max;
 
-				break;
-			}
+                break;
+            }
 
-	return os;
+    return os;
 }
 
 #if !STOCKFISH
-#if 0
-	/// 'On change' actions, triggered by an option's value change
-	// オプションの値が変更された時に呼び出されるOn changeアクション。
-
-	//static void on_clear_hash(const Option&) { Search::clear(); }
-	//static void on_hash_size(const Option& o) { TT.resize(usize(o)); }
-	static void on_logger(const Option& o) { start_logger(o); }
-	//static void on_threads(const Option& o) { Threads.set(usize(o)); }
-	//static void on_tb_path(const Option& o) { Tablebases::init(o); }
-	//static void on_eval_file(const Option&) { Eval::NNUE::init(); }
-
-	// --- やねうら王独自拡張分の前方宣言
-
-	// 前回のOptions["EvalDir"]
-	std::string last_eval_dir;
-
-#if defined(__EMSCRIPTEN__) && (defined(EVAL_NNUE) || defined(EVAL_SFNN))
-	// WASM NNUE
-	// 前回のOptions["EvalFile"]
-	std::string last_eval_file;
-#endif
-
-	std::ostream& operator<<(std::ostream& os, const OptionsMap& om)
-	{
-		// idxの順番を守って出力する
-		for (usize idx = 0; idx < om.size(); ++idx)
-			for (const auto& it : om)
-				if (it.second.idx == idx)
-				{
-					const Option& o = it.second;
-					os << "option name " << it.first << " type " << o.type;
-
-					if (o.type == "string" || o.type == "check" || o.type == "combo")
-						os << " default " << o.defaultValue;
-
-					if (o.type == "spin")
-						// この範囲はStockfishではfloatになっているが、
-						// やねうら王では、int64_tに変更する。
-						os << " default " << i64(stoll(o.defaultValue))
-						<< " min " << o.min
-						<< " max " << o.max;
-
-					// コンボボックス(やねうら王、独自追加)
-					// USIで規定されている。
-					if (o.list.size())
-						for (auto v : o.list)
-							os << " var " << v;
-
-					// Stockfishはこの関数、最初に改行を放り込むように書いてあるけども、
-					// 正直、使いにくいと思う。普通に末尾ごとに改行する。
-					os << std::endl;
-
-					break;
-				}
-
-		return os;
-	}
-
-	// --- 以下、やねうら王、独自拡張。
-
-	// 評価関数を読み込んだかのフラグ。これはevaldirの変更にともなってfalseにする。
-	bool load_eval_finished = false;
-
-#endif
-
 // エンジンオプションをコンパイル時に設定する機能
 // "ENGINE_OPTIONS"で指定した内容を設定する。
 // 例) #define ENGINE_OPTIONS "FV_SCALE=24;BookFile=no_book"
-// 📝 USIEngine::set_engine()から、すべてのオプションが生えたあとに呼び出される。
+// 📝 USIEngineのコンストラクタから、すべてのオプションが生えたあとに呼び出される。
 void OptionsMap::set_engine_options(const std::string& options)
 {
 	// ";"で区切って複数指定できるものとする。
@@ -411,8 +348,8 @@ void OptionsMap::set_engine_options(const std::string& options)
 //  やねうら王独自拡張
 // --------------------
 
-// カレントフォルダに"engine_option_profile.txt"(これは引数で指定されている)が
-// あればそれを読み込み、どのエンジンオプション群を生やすかを決定する。
+// 指定されたファイルがあれば読み込み、どのエンジンオプション群を生やすかを決定する。
+// 相対パスは実行ファイルのディレクトリを基準にする。
 // この関数は"usi"応答より前に呼ばれるため、USIプロトコルに余計な出力を混ぜない。
 void OptionsMap::read_engine_option_profile(const std::string& filename)
 {
@@ -452,8 +389,8 @@ void OptionsMap::read_engine_option_profile(const std::string& filename)
 	}
 }
 
-// カレントフォルダに"engine_options.txt"(これは引数で指定されている)が
-// あればそれをオプションとしてOptions[]の値をオーバーライドする機能。
+// 指定されたファイルがあれば、それをオプションとしてOptions[]の値を上書きする。
+// 相対パスは実行ファイルのディレクトリを基準にする。
 // ここで設定した値は、そのあとfixedフラグが立ち、その後、
 // 通常の"setoption"では変更できない。
 void OptionsMap::read_engine_options(const std::string& filename)
@@ -469,13 +406,11 @@ void OptionsMap::read_engine_options(const std::string& filename)
 		build_option(line);
 }
 
-// 思考エンジンがGUIからの"usi"に対して返す"option ..."文字列から
-// Optionオブジェクトを構築して、それを *this に突っ込む。
-// "engine_options.txt"というファイルの各行からOptionオブジェクト構築して
-// Optionの値を上書きするためにこの関数が必要。
-// "option name USI_Hash type spin default 256"
-// のような文字列が引数として渡される。
-// このとき、Optionのhandlerとidxは書き換えない。
+// 設定ファイルなどの1行を解析し、登録済みOptionの値を上書きする。
+// "USI_Hash 256"、"USI_Hash=256"、
+// "option name USI_Hash type spin default 256"などの形式を受け付ける。
+// オプション自体は新規作成せず、既存の型・範囲・handler・idxを保持する。
+// 値を受理した場合は、そのOptionをfixedにして後のsetoptionによる変更を防ぐ。
 void OptionsMap::build_option(const std::string& line)
 {
     // 「名前 値」「名前=値」「option name ... type ... default ...」を扱う。
@@ -581,7 +516,7 @@ std::string OptionsMap::set_option_if_exists(const std::string& option_name, con
 		// 大文字、小文字を無視して比較。
 		if (!StringExtension::stricmp(option_name, o.first))
 		{
-			options_map[o.first] = option_value;
+			o.second = option_value;
 			return std::string("Options[") + o.first + "] = " + option_value;
 		}
 	}
@@ -589,7 +524,7 @@ std::string OptionsMap::set_option_if_exists(const std::string& option_name, con
 }
 
 // idxを指定して、それに対応するOptionを取得する。
-std::pair<const std::string, const Option&> OptionsMap::get_option_by_idx(usize idx) const
+std::pair<const std::string&, const Option&> OptionsMap::get_option_by_idx(usize idx) const
 {
 	for (const auto& o : options_map)
 		if (o.second.idx == idx)

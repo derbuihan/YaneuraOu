@@ -2,13 +2,15 @@
 #define BOOK_H_INCLUDED
 
 #include "../types.h"
-#include "../extra/tools.h"
-#include "../position.h"
+#include "../score.h"
 #include "../misc.h"
-#include "../usi.h"
-#include "../testcmd/unit_test.h"
+#include "../usioption.h"
+#include "apery_book.h"
 
+#include <cstdint>
 #include <fstream>
+#include <functional>
+#include <string>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -16,23 +18,53 @@
 
 namespace YaneuraOu {
 
-namespace Search {
-struct LimitsType;
-using  RootMoves = std::vector<RootMove>;
-};
+class IEngine;
+class Position;
+namespace Search { struct UpdateContext; }
+namespace Test { class UnitTester; }
+namespace Tools { struct Result; }
+
+
+
+struct PackedSfen;
 
 // 定跡処理関連のnamespace
 namespace Book
 {
+#if !STOCKFISH
+// OptionsMapを参照で使いたい時に使うproxy。(やねうら王独自拡張)
+// 📝 C++ではclass memberの参照型はコンストラクタで初期化(代入)しなければならない。コンストラクタ以外で代入するには、
+//     std::reference_wrapperを用いればいいのだが、これを用いる場合、operator[]がうまく処理できない。
+//     そこで、operator[]を処理できるOptionsMapを用意する。これにより、コンストラクタ以外で代入できる。
+class OptionsMapRef
+{
+public:
+	// 参照のsetter/getter
+	void set_ref(OptionsMap& o) { options = &o; }
+	OptionsMap& get_ref() const { return *options; }
+
+	// -- 以下のmethodはOptionsMapの同名methodに委譲する。
+
+	const Option& operator[](const std::string& option_name) const { return (*options)[option_name]; };
+	void add(const std::string& option_name, const Option& option) { return (*options).add(option_name, option); }
+	bool book_options_v2() const { return (*options).book_options_v2(); }
+
+private:
+	OptionsMap* options = nullptr;
+};
+#endif
 static const char* BookDBHeader2016_100 = "#YANEURAOU-DB2016 1.00";
 
 // 定跡の指し手を返す時の型
 struct ProbeResult {
     // bestmove (定跡にhitしなければMOVE_NONE)
     Move bestmove;
-    // ⚠ cpに変換後のもの。
-    //     ValueからならScore::from_internal_score()で変換したものを設定する。
+    // 定跡に記録されたcp単位の評価値。
+    // Score::from_cp()で、単位を再変換せずに格納する。
     Score bestscore = 0;
+
+    // 選択した定跡手の探索深さ。定跡以外の探索省略では0。
+    int depth = 0;
 
     // pondermove(なければMOVE_NONE)
     Move pondermove;
@@ -89,7 +121,7 @@ struct BookMove
 	}
 };
 
-static std::ostream& operator<<(std::ostream& os, BookMove c);
+std::ostream& operator<<(std::ostream& os, BookMove c);
 
 // BookMovesで返し値などに使いたいのでこれを定義しておく。
 typedef std::vector<BookMove>::iterator BookMoveIterator;
@@ -112,7 +144,7 @@ struct BookMoves
 
 	// [ASYNC] BookMoveを一つ追加する
 	// ただし、その局面ですでに同じmoveの指し手が登録されている場合、
-	//   overwrite == true の時は、上書き動作となる。このとき、BookMove::num,win,loseは、合算した値となる。
+	//   overwrite == true の時は、指し手の情報を上書きし、採用回数を合算する。
 	//   overwrite == falseの時は、上書きされない。
 	void insert(const BookMove& book_move,bool overwrite);
 
@@ -124,7 +156,7 @@ struct BookMoves
 	// [ASYNC] ある指し手と同じBookMoveのエントリーを探して、あればそのポインターを返す。
 	std::shared_ptr<BookMove> find_move(const Move16 move) const;
 
-	// [ASYNC] この局面に登録されている指し手の数を返す。
+	// この局面に登録されている指し手の数を返す。ロックしないため、同時に変更してはならない。
 	// 指し手の数は、MAX_MOVESであるので、intの範囲で十分であるのだが、
 	// std::vector.size()とコンパチでないと色んなところで警告が出てうざいのでsize_tにしておく。
 	size_t size() const { return moves.size(); }
@@ -236,6 +268,9 @@ protected:
 	// このクラス(MemoryBookクラス)のfind()メソッドを用いること。
 	BookType book_body;
 
+	// Apery形式の定跡も、このMemoryBookごとに独立して保持する。
+	std::unique_ptr<AperyBook> apery_book;
+
 	// ↑を操作するときのmutex
 	std::recursive_mutex mutex_;
 
@@ -315,20 +350,18 @@ struct BookMoveSelector
     void set_options(OptionsMap& options);
 
 	// 定跡ファイルの読み込み。
-	// ・Search::clear()からこの関数を呼び出す。
-	// ・Search::clear()は、USIのisreadyコマンドのときに呼び出されるので
-	// 　定跡をメモリに丸読みするのであればこのタイミングで行なう。
-	// ・Search::clear()が呼び出されたときのOptions["BookOnTheFly"]の値をcaptureして使う。(ことになる)
+	// ・各Engineのisreadyに対する初期化処理から呼び出す。
+	// ・BookOnTheFlyの現在値を読み、メモリへの読み込みか都度読み込みかを選ぶ。
+	// ・定跡ファイルや読み込み設定が変わっていなければ、再読み込みを省略する。
 	void read_book();
 
 	// 定跡の指し手の選択
     /*
 		📓 現在の局面が定跡に登録されているかを調べる。
-			・Options["USI_OwnBook"]==trueにすることでエンジン側の定跡を有効化されていないなら、
-     　		probe()には常に失敗する。(falseが返る)
+			・Options["USI_OwnBook"]がfalseなら、bestmoveがMove::none()のProbeResultを返す。
 			・定跡の指し手の選択は、思考エンジンのオプション設定に従う。
-			・定跡にhitしなかった場合はMOVE_NONEが返る。
-			・画面には何も表示しない。
+			・戻り値はProbeResult。定跡にhitしなければbestmoveはMove::none()のまま。
+			・定跡候補のPVや選択に関する情報をupdatesのコールバックへ通知する。
 			・read_book()後、並列探索を開始する前に探索の制御スレッドから呼び出す。
 			・同じBookMoveSelectorに対して、複数スレッドから同時に呼び出してはならない。
 	*/
@@ -364,17 +397,19 @@ protected:
 	// GenerateAllLegalMovesがfalseの時、歩の不成の指し手を返さないことも保証する。
 	// 但し、ponderMoveが合法手であることは保証しない。
 	//
-	// 以下の3つの変数は、この関数がtrueを返した時のみ有効。
+	// 以下の出力引数は、この関数がtrueを返した時のみ有効。
 	// isRoot     : rootPosは、最初に渡されたrootPosと同じrootの局面。
 	// bestMove   : 今回選択された指し手
 	// ponderMove : bestMoveの次の定跡の指し手 
 	// value      : bestMoveの評価値。
+	// depth      : bestMoveの定跡に記録された探索深さ。
     bool probe_impl(Position&                    rootPos,
                     bool                         isRoot,
                     const Search::UpdateContext& updates,
                     Move16&                      bestMove,
                     Move16&                      ponderMove,
                     Value&                       value,
+                    int&                         depth,
                     bool                         forceHit = false);
 
 	// 定跡のpv文字列を生成して返す。
@@ -406,7 +441,7 @@ namespace BookTools
 // 
 // position_callbackは、その局面と、その局面での指し手が引数にセットされて呼び出される。
 // 与えたsfenの最後の局面では、MoveはMove::none()が入って呼び出される。
-void feed_position_string(Position& pos, const std::string& root_sfen, std::deque<StateInfo>& si,
+void feed_position_string(Position& pos, const std::string& root_sfen,
 	const std::function<void(Position&, Move)>& position_callback = [](Position&, Move) {});
 
 // 平手、駒落ちの開始局面集

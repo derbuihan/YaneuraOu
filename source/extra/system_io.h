@@ -23,7 +23,7 @@ namespace SystemIO
 	// 引数で渡されるlinesは空であるを期待しているが、空でない場合は、そこに追加されていく。
 	// 引数で渡されるtrimはtrueを渡すと末尾のスペース、タブがトリムされる。
 	// 先頭のUTF-8のBOM(EF BB BF)は無視する。
-	// 💡 filenameは、起動フォルダ相対で指定する。
+	// 💡 filenameは絶対パス、または実行ファイルのディレクトリからの相対パスで指定する。
 	Tools::Result ReadAllLines(const std::filesystem::path& filename, std::vector<std::string>& lines, bool trim = false);
     inline Tools::Result ReadAllLines(const std::string& filename, std::vector<std::string>& lines, bool trim = false) {
         return ReadAllLines(path_from_utf8(filename), lines, trim);
@@ -33,12 +33,12 @@ namespace SystemIO
     }
 
 	// ファイルにすべての行を書き出す。
-	// 💡 filenameは、起動フォルダ相対で指定する。
-	Tools::Result WriteAllLines(const std::filesystem::path& filename, std::vector<std::string>& lines);
-    inline Tools::Result WriteAllLines(const std::string& filename, std::vector<std::string>& lines) {
+	// 💡 filenameは絶対パス、または実行ファイルのディレクトリからの相対パスで指定する。
+	Tools::Result WriteAllLines(const std::filesystem::path& filename, const std::vector<std::string>& lines);
+    inline Tools::Result WriteAllLines(const std::string& filename, const std::vector<std::string>& lines) {
         return WriteAllLines(path_from_utf8(filename), lines);
     }
-    inline Tools::Result WriteAllLines(const char* filename, std::vector<std::string>& lines) {
+    inline Tools::Result WriteAllLines(const char* filename, const std::vector<std::string>& lines) {
         return WriteAllLines(path_from_utf8(filename), lines);
     }
 
@@ -46,12 +46,12 @@ namespace SystemIO
 	// ファイルサイズを64bit対応の位置取得APIで調べ、1GB単位で読み込む。
 	// ファイルサイズはsize_tで表現できる範囲に限る。
 	//
-	// read_file_to_memory()の引数のcallback_funcは、ファイルがオープン出来た時点でそのファイルサイズを引数として
+	// ReadFileToMemory()の引数のcallback_funcは、ファイルがオープン出来た時点でそのファイルサイズを引数として
 	// callbackされるので、バッファを確保して、その先頭ポインタを返す関数を渡すと、そこに読み込んでくれる。
 	//
 	// また、callbackされた関数のなかでバッファが確保できなかった場合や、想定していたファイルサイズと異なった場合は、
-	// nullptrを返せば良い。このとき、read_file_to_memory()は、読み込みを中断し、エラーリターンする。
-	// 💡 filenameは、起動フォルダ相対で指定する。
+	// nullptrを返せば良い。このとき、ReadFileToMemory()は、読み込みを中断し、エラーリターンする。
+	// 💡 filenameは絶対パス、または実行ファイルのディレクトリからの相対パスで指定する。
 
 	Tools::Result ReadFileToMemory(const std::filesystem::path& filename, std::function<void* (size_t)> callback_func);
     inline Tools::Result ReadFileToMemory(const std::string& filename, std::function<void* (size_t)> callback_func) {
@@ -60,11 +60,11 @@ namespace SystemIO
     inline Tools::Result ReadFileToMemory(const char* filename, std::function<void* (size_t)> callback_func) {
         return ReadFileToMemory(path_from_utf8(filename), std::move(callback_func));
     }
-	Tools::Result WriteMemoryToFile(const std::filesystem::path& filename, void* ptr, size_t size);
-    inline Tools::Result WriteMemoryToFile(const std::string& filename, void* ptr, size_t size) {
+	Tools::Result WriteMemoryToFile(const std::filesystem::path& filename, const void* ptr, size_t size);
+    inline Tools::Result WriteMemoryToFile(const std::string& filename, const void* ptr, size_t size) {
         return WriteMemoryToFile(path_from_utf8(filename), ptr, size);
     }
-    inline Tools::Result WriteMemoryToFile(const char* filename, void* ptr, size_t size) {
+    inline Tools::Result WriteMemoryToFile(const char* filename, const void* ptr, size_t size) {
         return WriteMemoryToFile(path_from_utf8(filename), ptr, size);
     }
 
@@ -82,7 +82,7 @@ namespace SystemIO
 		virtual ~TextReader();
 
 		// ファイルをopenする。
-		// 💡 filenameは、起動フォルダ相対で指定する。
+		// 💡 filenameは絶対パス、または実行ファイルのディレクトリからの相対パスで指定する。
 		Tools::Result Open(const std::filesystem::path& filename);
         Tools::Result Open(const std::string& filename) { return Open(path_from_utf8(filename)); }
         Tools::Result Open(const char* filename) { return Open(path_from_utf8(filename)); }
@@ -90,15 +90,11 @@ namespace SystemIO
 		// Open()を呼び出してオープンしたファイルをクローズする。
 		void Close();
 
-		// ファイルの終了判定。
-		// ファイルを最後まで読み込んだのなら、trueを返す。
-
 		// 1行読み込む(改行まで) 引数のlineに代入される。
 		// 改行コードは返さない。
 		// SkipEmptyLine(),SetTrim()の設定を反映する。
 		// Eofに達した場合は、返し値としてTools::ResultCode::Eofを返す。
 		// 先頭のUTF-8のBOM(EF BB BF)は無視する。
-		// 💡 filenameは、起動フォルダ相対で指定する。
 		Tools::Result ReadLine(std::string& line);
 
 		// ReadLine()で空行を読み飛ばすかどうかの設定。
@@ -114,6 +110,7 @@ namespace SystemIO
 
 		// ファイルサイズの取得
 		// ファイルポジションは先頭に移動する。
+		// 先読みバッファは初期化しないため、Open()直後のReadLine()前に呼ぶ。
 		size_t GetSize();
 
 		// 現在のファイルポジションを取得する。
@@ -156,8 +153,8 @@ namespace SystemIO
 		// 次の文字 c = buffer[cursor]
 		size_t cursor;
 
-		// eofフラグ。
-		// fp.eof()は、bufferにまだ未処理のデータが残っているかも知れないのでそちらを信じるわけにはいかない。
+		// 最後のバッファ読み込みでデータを取得できなかったことを示す。
+		// ファイル終端のほか、読み込みエラーでもtrueになる。
 		bool is_eof;
 
 		// 直前が\r(CR)だったのか？のフラグ
@@ -182,13 +179,10 @@ namespace SystemIO
 		// 書き出し用のバッファサイズ([byte])
 		static constexpr size_t buf_size = 4096;
 
-		// 💡 filenameは、起動フォルダ相対で指定する。
+		// 💡 filenameは絶対パス、または実行ファイルのディレクトリからの相対パスで指定する。
 		Tools::Result Open(const std::filesystem::path& filename);
         Tools::Result Open(const std::string& filename) { return Open(path_from_utf8(filename)); }
         Tools::Result Open(const char* filename) { return Open(path_from_utf8(filename)); }
-
-		// 文字列を書き出す(改行コードは書き出さない)
-		Tools::Result Write(const std::string& str);
 
 		// 1行を書き出す(改行コードも書き出す) 改行コードは"\r\n"とする。
 		Tools::Result WriteLine(const std::string& line);
@@ -235,7 +229,7 @@ namespace SystemIO
 	{
 	public:
 		// ファイルのopen
-		// 💡 filenameは、起動フォルダ相対で指定する。
+		// 💡 filenameは絶対パス、または実行ファイルのディレクトリからの相対パスで指定する。
 		Tools::Result Open(const std::filesystem::path& filename);
         Tools::Result Open(const std::string& filename) { return Open(path_from_utf8(filename)); }
         Tools::Result Open(const char* filename) { return Open(path_from_utf8(filename)); }
@@ -245,11 +239,11 @@ namespace SystemIO
 		size_t GetSize();
 
 		// ptrの指すメモリにsize[byte]だけファイルから読み込む
-		// ファイルの末尾を超えて読み込もうとした場合、Eofが返る。
-		// ファイルの末尾に超えて読み込もうとしなかった場合、Okが返る。
-		// 引数で渡されたバイト数読み込むことができなかった場合、FileReadErrorが返る。
+		// fread後にEOFが検出された場合はEofを返す。
+		// EOFでなく、指定バイト数を読み込めなかった場合はFileReadErrorを返す。
+		// 指定バイト数を読み込めた場合はOkを返す。末尾までちょうど読んだ場合も含む。
 		// size_of_read_bytesがnullptrでない場合、実際に読み込まれたバイト数が代入される。
-		// ※　sizeは2GB制限があるので気をつけて。
+		// sizeはsize_tで表現できる範囲。実際に扱えるサイズは環境や標準ライブラリにも依存する。
 		Tools::Result Read(void* ptr , size_t size, size_t* size_of_read_bytes = nullptr);
 	};
 
@@ -259,14 +253,14 @@ namespace SystemIO
 	public:
 		// ファイルのopen
 		// append == trueで呼び出すと、このあとWriteしたものはファイル末尾に追記される。
-		// 💡 filenameは、起動フォルダ相対で指定する。
+		// 💡 filenameは絶対パス、または実行ファイルのディレクトリからの相対パスで指定する。
 		Tools::Result Open(const std::filesystem::path& filename, bool append = false);
         Tools::Result Open(const std::string& filename, bool append = false) { return Open(path_from_utf8(filename), append); }
         Tools::Result Open(const char* filename, bool append = false) { return Open(path_from_utf8(filename), append); }
 
 		// ptrの指すメモリからsize[byte]だけファイルに書き込む。
-		// ※　sizeは2GB制限があるので気をつけて。
-		Tools::Result Write(void* ptr, size_t size);
+		// sizeはsize_tで表現できる範囲。実際に扱えるサイズは環境や標準ライブラリにも依存する。
+		Tools::Result Write(const void* ptr, size_t size);
 	};
 };
 

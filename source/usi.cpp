@@ -26,6 +26,7 @@
 #include "usioption.h"
 
 #if !STOCKFISH
+#include "evaluate.h"
 #include "extra/system_io.h"
 #include "extra/tools.h"
 #include "testcmd/unit_test.h"
@@ -33,6 +34,11 @@
 #if defined(__EMSCRIPTEN__)
 // yaneuraou.wasm
 #include <emscripten.h>
+#if defined(USER_ENGINE) || defined(YANEURAOU_MATE_ENGINE) || defined(YANEURAOU_ENGINE_DEEP)
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#endif // 汎用プールを使うエンジン
 #endif
 #endif
 
@@ -74,8 +80,8 @@ void makebook(IEngine& engine, std::istringstream& is);
 */
 
 template<typename... Ts>
-struct overload : Ts... {
-	using Ts::operator()...;
+struct overload: Ts... {
+    using Ts::operator()...;
 };
 
 template<typename... Ts>
@@ -83,11 +89,11 @@ overload(Ts...) -> overload<Ts...>;
 
 // string_viewで受け取ったものを"\n"で複数行に分割して、それをinfo stringとして出力する。
 void USIEngine::print_info_string(std::string_view str) {
-	sync_cout_start();
-	for (auto& line : split(str, "\n"))
-		if (!is_whitespace(line))
-			std::cout << "info string " << line << '\n';
-	sync_cout_end();
+    sync_cout_start();
+    for (auto& line : split(str, "\n"))
+        if (!is_whitespace(line))
+            std::cout << "info string " << line << '\n';
+    sync_cout_end();
 }
 
 #if STOCKFISH
@@ -106,13 +112,11 @@ USIEngine::USIEngine(CommandLine cli_) :
 
     // すべての読み筋出力listenerを初期化する。
     init_search_update_listeners();
-    // 📝 やねうら王では、外部からEngine派生classをset_engine()でセットするので、
-    //     そのタイミングで呼び出さないと駄目。
+    // 📝 やねうら王でも、渡されたEngineの構築後に呼び出す。
 }
 #else
 
-void USIEngine::set_engine(IEngine& _engine) {
-    engine.set_engine(_engine);
+USIEngine::USIEngine(IEngine& engine_) : engine(engine_) {
 
     // "engine_option_profile.txt"で、どのオプション群を生やすかを決める。
     // これは"usi"応答より前に反映される必要がある。
@@ -126,8 +130,8 @@ void USIEngine::set_engine(IEngine& _engine) {
     //     期待するコードになっているので呼び出して初期化してやる。
     //     また、その時にエンジンオプションを追加する。
 
-#if defined(USE_CLASSIC_EVAL) || defined(EVAL_SFNN)
-    Eval::add_options(engine.get_options(), engine.get_threads());
+#if defined(USE_CLASSIC_EVAL) && !defined(EVAL_NNUE)
+    Eval::add_options(engine.get_options());
 #endif
 
 	// optionの値が変更された時に、その結果文字列を出力するためのhandlerを設定してやる。
@@ -142,9 +146,7 @@ void USIEngine::set_engine(IEngine& _engine) {
     engine.get_options().set_engine_options(ENGINE_OPTIONS);
 #endif
 
-    // 📝 セットされたEngineに対してlisterを設定する必要がある。
-    //     Stockfishは、USIEngineのコンストラクタで行っているが、
-    //     やねうら王ではEngineの差し替えができるのでこのタイミング。
+    // 📝 渡されたEngineに通知先を設定する。
     init_search_update_listeners();
 }
 
@@ -206,13 +208,13 @@ void USIEngine::loop()
     {
         // Wait for an input or an end-of-file (EOF) indication.
         // 入力またはファイル終端を待つ。
-        if (cli.argc <= 1 // diff:ignore
+        if (cli.argc == 1
             && !getline(std::cin, cmd))  // Wait for an input or an end-of-file (EOF) indication
             cmd = "quit";
     } while (!usi_cmdexec(cmd) && cli.argc <= 1); // diff:ignore
 #else
     // 起動時コマンドは、マルチインスタンス時に注入先を選べるよう、
-    // 選択されたEngineのentry point側からコマンドキューへ積む。
+    // 起動処理から対象のUSIEngineのコマンドキューへ積む。
 
 #if !defined(__EMSCRIPTEN__)
 
@@ -284,12 +286,12 @@ bool USIEngine::usi_cmdexec(const std::string& cmd) { // diff:ignore
         // Stochastic Ponder中にhitした。
         if (stochastic_ponder_rewound)
         {
+            const TimePoint ponderhitTime = now();
 			// 思考をいったん停止。このときbestmoveを出力されると困るので抑制してから。
-            auto on_bestmove = engine.get_on_bestmove();
-            engine.set_on_bestmove([](auto,auto) {});
+            engine.set_bestmove_suppressed(true);
 	        engine.stop();
             engine.wait_for_search_finished();
-            engine.set_on_bestmove(std::move(on_bestmove));
+            engine.set_bestmove_suppressed(false);
 
 			// 1手前の局面で思考させていたので、現在の局面にする必要がある。
 
@@ -301,8 +303,9 @@ bool USIEngine::usi_cmdexec(const std::string& cmd) { // diff:ignore
 			std::istringstream iss2(last_go_cmd_string);
             iss2 >> token; // 先頭の"go"を捨てる。
             // ponderの位置に依存せず制限を読み直し、通常探索として再開する。
-            // parse_limits()で開始時刻も今回のponderhit時刻へ更新する。
+            // 開始時刻は処理冒頭で保存したponderhit時刻とし、探索停止待ちや局面復元の時間も含める。
             auto limits = parse_limits(iss2);
+            limits.startTime  = ponderhitTime;
             limits.ponderMode = false;
             engine.go(limits);
 		}
@@ -381,16 +384,16 @@ bool USIEngine::usi_cmdexec(const std::string& cmd) { // diff:ignore
     // 独自の非UCIコマンドを追加する（主にデバッグ目的）。
     // これらのコマンドは探索中に使用してはならない！
 
-    // 📝 flipは盤面を180°回転させたsfenを出力する。
+    // 📝 flipは盤面を180°回転させて先後を交換する。表示には続けてdコマンドを使う。
     else if (token == "flip")
-#if STOCKFISH
     {
         if (auto err = engine.flip())
             terminate_on_critical_error(err->what());
+#if !STOCKFISH
+        // 反転前の手順では確率的ponderを巻き戻せない。
+        last_position_cmd_string = "position sfen " + engine.sfen();
+#endif // !STOCKFISH
     }
-#else
-        engine.flip();
-#endif
 
     // ベンチコマンド(これは常に使える)
     else if (token == "bench")
@@ -419,14 +422,19 @@ bool USIEngine::usi_cmdexec(const std::string& cmd) { // diff:ignore
         std::optional<std::filesystem::path> file;
         std::string                          filename;
 
-        if (is >> filename)
+        // Read the rest of the line, the path can contain spaces
+        if (std::getline(is >> std::ws, filename))
+        {
+            filename.erase(filename.find_last_not_of(" \t\r") + 1);
             file = path_from_utf8(filename);
+        }
 
         engine.save_network(file);
 #else
-    std::string file;
-    is >> file;
-    engine.save_network(file);
+        std::string file;
+        std::getline(is >> std::ws, file);
+        file.erase(file.find_last_not_of(" \t\r") + 1);
+        apply_idle([&] { engine.save_network(file); });
 #endif
     }
 
@@ -442,7 +450,8 @@ bool USIEngine::usi_cmdexec(const std::string& cmd) { // diff:ignore
               << sync_endl;
 
     else if (!token.empty() && token[0] != '#')
-        sync_cout << "Unknown command: '" << cmd << "'. Type help for more information." << sync_endl;
+        sync_cout << "Unknown command: '" << cmd << "'. Type help for more information."
+                  << sync_endl;
 #else
 
 	// --------------------------------
@@ -454,8 +463,13 @@ bool USIEngine::usi_cmdexec(const std::string& cmd) { // diff:ignore
         enqueue_command_from_file(is);
 
 	// evaluate()を呼び出して生の評価値の出力。(デバッグ用)
-	else if (token == "e")
-        sync_cout << "eval = " << engine.evaluate() << sync_endl;
+	else if (token == "e") {
+        const Value value = engine.evaluate();
+        if (value == VALUE_NONE)
+            sync_cout << "eval = none" << sync_endl;
+        else
+            sync_cout << "eval = " << value << sync_endl;
+    }
 
     // この局面での指し手をすべて出力
     else if (token == "moves")
@@ -561,15 +575,15 @@ bool USIEngine::usi_cmdexec(const std::string& cmd) { // diff:ignore
 // コマンドラインを解析して、Search::LimitsTypeに反映させて返す。
 Search::LimitsType USIEngine::parse_limits(std::istream& is) {
 
-	Search::LimitsType limits;
-	std::string        token;
+    Search::LimitsType limits;
+    std::string        token;
 
-	// 📝 "go"が呼び出された時にこの関数が呼び出される。
-	//     なるべく早くに探索開始時刻をlimits.startTimeに格納しておかないと
-	//     サーバー時刻との差が生じてしまうから、早めに格納する。
+    // 📝 "go"が呼び出された時にこの関数が呼び出される。
+    //     なるべく早くに探索開始時刻をlimits.startTimeに格納しておかないと
+    //     サーバー時刻との差が生じてしまうから、早めに格納する。
 
     limits.startTime = now();  // The search starts as early as possible
-							   // 探索はできるだけ早く開始される
+                               // 探索はできるだけ早く開始される
 
     // エンジンオプションによる探索制限(0なら無制限)
     // このあと、depthもしくはnodesが指定されていたら、その値で上書きされる。(この値は無視される)
@@ -580,51 +594,51 @@ Search::LimitsType USIEngine::parse_limits(std::istream& is) {
     limits.nodes = options.count("NodesLimit") ? (u64) options["NodesLimit"] : 0;
 #endif
 
-	while (is >> token)
+    while (is >> token)
     {
 
-		/* 📓 searchmovesとは？
-		
-			探索すべき指し手。(探索開始局面から特定の初手だけ探索させるとき)
+        /* 📓 searchmovesとは？
 
-			これ、Stockfishのコードでこうなっているからそのままにしてあるが、
-			これを指定しても定跡の指し手としてはこれ以外を指したりする問題はある。
-			またふかうら王ではこのオプションをサポートしていない。
-			ゆえに、非対応扱いで考えて欲しい。
-		*/
+            探索すべき指し手。(探索開始局面から特定の初手だけ探索させるとき)
 
-		if (token == "searchmoves")  // Needs to be the last command on the line
-			                         // この行の最後のコマンドである必要がある
-		{
-			// 残りの指し手すべてをsearchMovesに突っ込む。
-			while (is >> token)
+            これ、Stockfishのコードでこうなっているからそのままにしてあるが、
+            これを指定しても定跡の指し手としてはこれ以外を指したりする問題はある。
+            またふかうら王ではこのオプションをサポートしていない。
+            ゆえに、非対応扱いで考えて欲しい。
+        */
+
+        if (token == "searchmoves")  // Needs to be the last command on the line
+                                     // この行の最後のコマンドである必要がある
+        {
+            // 残りの指し手すべてをsearchMovesに突っ込む。
+            while (is >> token)
 #if STOCKFISH
-				limits.searchmoves.push_back(to_lower(token));
+                limits.searchmoves.push_back(to_lower(token));
 #else
-				// チェスUCIではsearchmovesを小文字化しても問題ないが、将棋USIでは
-				// "P*5e"のように打ち駒の駒種を大文字で表すので、大文字小文字を保持する。
-				limits.searchmoves.push_back(token);
+                // チェスUCIではsearchmovesを小文字化しても問題ないが、将棋USIでは
+                // "P*5e"のように打ち駒の駒種を大文字で表すので、大文字小文字を保持する。
+                limits.searchmoves.push_back(token);
 #endif
             break;
-		}
+        }
 
-		// 先手、後手の残り時間。[ms]
+        // 先手、後手の残り時間。[ms]
         else if (token == "wtime")
-			is >> limits.time[WHITE];
-		else if (token == "btime")
-			is >> limits.time[BLACK];
+            is >> limits.time[WHITE];
+        else if (token == "btime")
+            is >> limits.time[BLACK];
 
-		// フィッシャールール時における時間
+        // フィッシャールール時における時間
         else if (token == "winc")
-			is >> limits.inc[WHITE];
-		else if (token == "binc")
-			is >> limits.inc[BLACK];
+            is >> limits.inc[WHITE];
+        else if (token == "binc")
+            is >> limits.inc[BLACK];
 
 #if STOCKFISH
-		// あと何手で引き分けとなるか。
-		// 🤔 やねうら王ではサポートしない。GUIが対応していないし…。
-		else if (token == "movestogo")
-			is >> limits.movestogo;
+        // あと何手で引き分けとなるか。
+        // 🤔 やねうら王ではサポートしない。GUIが対応していないし…。
+        else if (token == "movestogo")
+            is >> limits.movestogo;
 #else
         // 秒読み設定。
         // 📝 USIでは"byoyomi"として指定できる。
@@ -643,30 +657,30 @@ Search::LimitsType USIEngine::parse_limits(std::istream& is) {
         }
 
         // ランダム時間の思考を行う、"rtime"。
-        // 例) "go rtime 100"だと100～300[ms]思考する。
-		// 📌 やねうら王独自
-		else if (token == "rtime")
+        // 例) "go rtime 100"では100～149msを設定する。手数が進むと乱数の幅は小さくなる。
+        // 📌 やねうら王独自
+        else if (token == "rtime")
             is >> limits.rtime;
 
 #endif
         // この探索深さで探索を打ち切る
         else if (token == "depth")
-			is >> limits.depth;
+            is >> limits.depth;
 
-		// この探索ノード数で探索を打ち切る
-		else if (token == "nodes")
-			is >> limits.nodes;
+        // この探索ノード数で探索を打ち切る
+        else if (token == "nodes")
+            is >> limits.nodes;
 
-		// 持ち時間固定(将棋だと対応しているGUIが無いが..)
-		else if (token == "movetime")
-			is >> limits.movetime;
+        // 持ち時間固定(将棋だと対応しているGUIが無いが..)
+        else if (token == "movetime")
+            is >> limits.movetime;
 
         // 詰み探索。
-		// 📝 UCIではこのあとには手数が入っており、その手数以内に詰むかどうかを判定するが、
+        // 📝 UCIではこのあとには手数が入っており、その手数以内に詰むかどうかを判定するが、
         //     USIでは、ここは探索のための時間制限に変更となっている。
 #if STOCKFISH
-		else if (token == "mate")
-			is >> limits.mate;
+        else if (token == "mate")
+            is >> limits.mate;
 #else
         else if (token == "mate")
         {
@@ -689,20 +703,20 @@ Search::LimitsType USIEngine::parse_limits(std::istream& is) {
         }
 #endif
 
-		/* 📓 perftとは？
-		       パフォーマンステストの略。
+        /* 📓 perftとは？
+               パフォーマンステストの略。
                合法手N手で到達できる局面の数を求める。
-		*/
-		else if (token == "perft")
-			is >> limits.perft;
+        */
+        else if (token == "perft")
+            is >> limits.perft;
 
-		// 時間無制限。
-		else if (token == "infinite")
-			limits.infinite = 1;
+        // 時間無制限。
+        else if (token == "infinite")
+            limits.infinite = 1;
 
-		// ponderモードでの思考。
+        // ponderモードでの思考。
         else if (token == "ponder")
-			limits.ponderMode = true;
+            limits.ponderMode = true;
 
         if (is.fail())
             terminate_on_critical_error("Invalid argument for '" + token + "'");
@@ -727,23 +741,27 @@ Search::LimitsType USIEngine::parse_limits(std::istream& is) {
 // go()は、思考エンジンがUSIコマンドの"go"を受け取ったときに呼び出される。
 // この関数は、入力文字列から思考時間とその他のパラメーターをセットし、探索を開始する。
 
-void USIEngine::go(std::istringstream& is)
-{
+void USIEngine::go(std::istringstream& is) {
     Search::LimitsType limits = parse_limits(is);
 
-	if (limits.perft)
-		perft(limits);
-	else
+    if (limits.perft)
+        perft(limits);
+    else
 #if STOCKFISH
-		engine.go(limits);
+        engine.go(limits);
 #else
-	{
+    {
+        const bool wasRewound = stochastic_ponder_rewound;
         stochastic_ponder_rewound = false;
         // Stochastic Ponderでは、moves節の最後の指し手だけを除いて1手戻す。
         // 履歴がなければ元の局面のまま通常のponderを行う。
         if (limits.ponderMode && engine.get_options().count("Stochastic_Ponder")
             && engine.get_options()["Stochastic_Ponder"])
         {
+            // isreadyやベンチ、埋め込み利用で局面が変更された場合も現在の手順を使う。
+            if (auto history = engine.position_history_as_usi())
+                if (!wasRewound || *history != stochastic_ponder_rewound_history)
+                    last_position_cmd_string = std::move(*history);
             std::istringstream command(last_position_cmd_string);
             std::string token, previousPosition;
             bool moves = false;
@@ -765,11 +783,15 @@ void USIEngine::go(std::istringstream& is)
                                     // 先頭の"position"を読み飛ばす。
                 position(previous);
                 stochastic_ponder_rewound = true;
+                stochastic_ponder_rewound_history = engine.position_history_as_usi().value_or("");
+                // オプションのON/OFFではなく、実際に巻き戻したことを探索側へ伝える。
+                // 履歴がない通常のponderや、ponderhit後の再探索ではfalseのままにする。
+                limits.stochasticPonderRewound = true;
             }
         }
 
-		engine.go(limits);
-	}
+        engine.go(limits);
+    }
 #endif
 }
 
@@ -779,7 +801,14 @@ void USIEngine::bench(std::istream& args) {
     std::string token;
     u64         num, nodes = 0, cnt = 1;
     u64         nodesSearched = 0;
+#if STOCKFISH
     const auto& options       = engine.get_options();
+#endif
+
+#if !STOCKFISH
+    // 前の探索を待って初期化してから、一時的な通知先へ切り替える。
+    isready();
+#endif
 
     engine.set_on_update_full([&](const auto& i) {
         nodesSearched = i.nodes;
@@ -790,14 +819,14 @@ void USIEngine::bench(std::istream& args) {
 #endif
     });
 
-#if !STOCKFISH
-	// USIEngine::isready()を呼び出してやらかないと"engine_options.txt"などの読み込みが行われない。
-    isready();
+#if STOCKFISH
+    std::vector<std::string> list = Benchmark::setup_bench(engine.fen(), args);
+#else
+    std::vector<std::string> list = Benchmark::setup_bench(engine.sfen(), args);
 #endif
 
-    std::vector<std::string> list = Benchmark::setup_bench(engine.sfen(), args);
-
-    num = count_if(list.begin(), list.end(), [](const std::string& s) { return s.find("go ") == 0 || s.find("eval") == 0; });
+    num = count_if(list.begin(), list.end(),
+                   [](const std::string& s) { return s.find("go ") == 0 || s.find("eval") == 0; });
 
     TimePoint elapsed = now();
 
@@ -809,7 +838,11 @@ void USIEngine::bench(std::istream& args) {
 
         if (token == "go" || token == "eval")
         {
+#if STOCKFISH
+            std::cerr << "\nPosition: " << cnt++ << '/' << num << " (" << engine.fen() << ")"
+#else
             std::cerr << "\nPosition: " << cnt++ << '/' << num << " (" << engine.sfen() << ")"
+#endif
                       << std::endl;
             if (token == "go")
             {
@@ -839,13 +872,13 @@ void USIEngine::bench(std::istream& args) {
         else if (token == "position")
             position(is);
         else if (token == "ucinewgame")
-						// 💡 Stockfishとの互換性維持のため"usinewgame"と変更していない。
-						//     どうせ内部でしか使わない符号みたいなものなので…。
+                        // 💡 Stockfishとの互換性維持のため"usinewgame"と変更していない。
+                        //     どうせ内部でしか使わない符号みたいなものなので…。
         {
-			engine.search_clear();  // search_clear may take a while
+            engine.search_clear();  // search_clear may take a while
                                     // search_clear は時間がかかることがある
 
-			elapsed = now();
+            elapsed = now();
         }
     }
 
@@ -871,12 +904,17 @@ void USIEngine::bench(std::istream& args) {
 
 void USIEngine::benchmark(std::istream& args) {
 
-	// Probably not very important for a test this long, but include for completeness and sanity.
+    // Probably not very important for a test this long, but include for completeness and sanity.
     // このように長いテストではおそらくあまり重要ではないが、完全性と安心のために含めておく。
     static constexpr int NUM_WARMUP_POSITIONS = 3;
 
     std::string token;
     u64         cnt = 1;
+
+#if !STOCKFISH
+    // 前の探索の通知を維持したまま終了を待ち、設定ファイルも読み込む。
+    isready();
+#endif
 
     engine.set_on_update_full([](const auto&) {});
     engine.set_on_iter([](const auto&) {});
@@ -884,21 +922,16 @@ void USIEngine::benchmark(std::istream& args) {
     engine.set_on_bestmove([](const auto&, const auto&) {});
     engine.set_on_verify_network([](const auto&) {});
 
-#if !STOCKFISH
-	// USIEngine::isready()を呼び出してやらかないと"engine_options.txt"などの読み込みが行われない。
-    isready();
-#endif
-
     Benchmark::BenchmarkSetup setup = Benchmark::setup_benchmark(args);
 
     const auto numGoCommands = count_if(setup.commands.begin(), setup.commands.end(),
-                                             [](const std::string& s) { return s.find("go ") == 0; });
+                                        [](const std::string& s) { return s.find("go ") == 0; });
 
     // Set options once at the start.
     auto ss = std::istringstream("name Threads value " + std::to_string(setup.threads));
     setoption(ss);
 #if STOCKFISH
-	ss = std::istringstream("name Hash value " + std::to_string(setup.ttSize));
+    ss = std::istringstream("name Hash value " + std::to_string(setup.ttSize));
     setoption(ss);
     ss = std::istringstream("name UCI_Chess960 value false");
     setoption(ss);
@@ -917,11 +950,14 @@ void USIEngine::benchmark(std::istream& args) {
         if (token == "go")
         {
             // One new line is produced by the search, so omit it here
+            // 探索側で改行を出力するため、ここでは改行しない。
             std::cerr << "\rWarmup position " << cnt++ << '/' << NUM_WARMUP_POSITIONS;
 
             Search::LimitsType limits = parse_limits(is);
 
             // Run with silenced network verification
+            // Stockfishではネットワーク検証の出力を抑えて実行する。
+            // やねうら王のverify_network()は現在空実装。
             engine.go(limits);
             engine.wait_for_search_finished();
         }
@@ -957,8 +993,12 @@ void USIEngine::benchmark(std::istream& args) {
 
     engine.search_clear();  // search_clear may take a while
 
-#if STOCKFISH || defined(YANEURAOU_ENGINE)
+#if STOCKFISH
     Time::time_point elapsed;
+#else
+#if defined(YANEURAOU_ENGINE)
+    Time::time_point elapsed;
+#endif // defined(YANEURAOU_ENGINE)
 #endif
 
     Time::duration totalTime(0);
@@ -966,7 +1006,7 @@ void USIEngine::benchmark(std::istream& args) {
 
     engine.set_on_update_full([&](const Engine::InfoFull& i) { nodesSearched = i.nodes; });
 
-#if STOCKFISH || defined(YANEURAOU_ENGINE)
+#if STOCKFISH
     engine.set_on_start([&elapsed, &nodesSearched]() {
         elapsed       = Time::now();
         nodesSearched = 0;
@@ -977,6 +1017,19 @@ void USIEngine::benchmark(std::istream& args) {
           totalTime += Time::now() - elapsed;
           nodes += nodesSearched;
       });
+#else
+#if defined(YANEURAOU_ENGINE)
+    engine.set_on_start([&elapsed, &nodesSearched]() {
+        elapsed       = Time::now();
+        nodesSearched = 0;
+    });
+
+    engine.set_on_bestmove(
+      [&totalTime, &elapsed, &nodes, &nodesSearched](const auto&, const auto&) {
+          totalTime += Time::now() - elapsed;
+          nodes += nodesSearched;
+      });
+#endif // defined(YANEURAOU_ENGINE)
 #endif
 
     for (const auto& cmd : setup.commands)
@@ -988,23 +1041,30 @@ void USIEngine::benchmark(std::istream& args) {
         if (token == "go")
         {
             // One new line is produced by the search, so omit it here
+            // 探索側で改行を出力するため、ここでは改行しない。
             std::cerr << "\rPosition " << cnt++ << '/' << numGoCommands;
 
             Search::LimitsType limits = parse_limits(is);
 
-#if !STOCKFISH && !defined(YANEURAOU_ENGINE)
-            // 開始通知を送らない構成では、goから探索終了待ちまでを測る。
+#if !STOCKFISH
+#if !defined(YANEURAOU_ENGINE)
+            // 通常探索を含まない構成では、goから探索終了待ちまでを測る。
             nodesSearched = 0;
             const auto elapsed = Time::now();
 #endif
+#endif
 
             // Run with silenced network verification
+            // Stockfishではネットワーク検証の出力を抑えて実行する。
+            // やねうら王のverify_network()は現在空実装。
             engine.go(limits);
             engine.wait_for_search_finished();
 
-#if !STOCKFISH && !defined(YANEURAOU_ENGINE)
+#if !STOCKFISH
+#if !defined(YANEURAOU_ENGINE)
             totalTime += Time::now() - elapsed;
             nodes += nodesSearched;
+#endif
 #endif
             updateHashfullReadings();
         }
@@ -1022,8 +1082,9 @@ void USIEngine::benchmark(std::istream& args) {
 
     std::cerr << "\n";
 
-    static_assert(std::size(hashfullAges) == 2 && hashfullAges[0] == 0 && hashfullAges[1] == 999,
-                  "Hardcoded for display. Would complicate the code needlessly in the current state.");
+    static_assert(
+      std::size(hashfullAges) == 2 && hashfullAges[0] == 0 && hashfullAges[1] == 999,
+      "Hardcoded for display. Would complicate the code needlessly in the current state.");
 
     std::string threadBinding = engine.thread_binding_information_as_string();
     if (threadBinding.empty())
@@ -1059,17 +1120,23 @@ void USIEngine::benchmark(std::istream& args) {
 
 }
 
+// 探索を停止し、終了を待ってから変更処理を実行する。
+void USIEngine::apply_idle(const std::function<void()>& mutate) {
+    engine.stop();
+    engine.wait_for_search_finished();
+    mutate();
+}
+
 // "setoption"コマンド応答。
 void USIEngine::setoption(std::istringstream& is) {
-    engine.wait_for_search_finished();
-    engine.get_options().setoption(is);
+    apply_idle([&] { engine.get_options().setoption(is); });
 }
 
 u64 USIEngine::perft(const Search::LimitsType& limits) {
 #if STOCKFISH
     auto result = engine.perft(engine.fen(), limits.perft, engine.get_options()["UCI_Chess960"]);
 #else
-    auto result = engine.perft(engine.sfen(), limits.perft /*, engine.get_options()["UCI_Chess960"]*/);
+    auto result = engine.perft(engine.sfen(), limits.perft);
 #endif
     if (auto err = std::get_if<PositionSetError>(&result))
         terminate_on_critical_error(err->what());
@@ -1080,12 +1147,41 @@ u64 USIEngine::perft(const Search::LimitsType& limits) {
 }
 
 // "position"コマンドのhandler
+#if STOCKFISH
 void USIEngine::position(std::istringstream& is) {
-	std::string token, sfen;
+    std::string token, fen;
 
     is >> token;
 
     if (token == "startpos")
+    {
+        fen = StartFEN;
+        is >> token;  // Consume the "moves" token, if any
+                      // "moves"トークンがあれば読み飛ばす。
+    }
+    else if (token == "fen")
+        while (is >> token && token != "moves")
+            fen += token + " ";
+    else
+        return;
+
+    std::vector<std::string> moves;
+
+    while (is >> token)
+        moves.push_back(token);
+
+    auto err = engine.set_position(fen, moves);
+    if (err.has_value())
+        terminate_on_critical_error(err->what());
+}
+#else
+std::optional<PositionSetError> USIEngine::set_position(IEngine& engine, std::istream& is) {
+	std::string token, sfen;
+
+    is >> token;
+    const bool fromStartpos = token == "startpos";
+
+    if (fromStartpos)
     {
         // 初期局面として初期局面のFEN形式の入力が与えられたとみなして処理する。
         sfen = StartSFEN;
@@ -1094,13 +1190,6 @@ void USIEngine::position(std::istringstream& is) {
     }
     // 局面がfen形式で指定されているなら、その局面を読み込む。
     // UCI(チェスプロトコル)ではなくUSI(将棋用プロトコル)だとここの文字列は"fen"ではなく"sfen"
-#if STOCKFISH
-    else if (token == "fen")
-        while (is >> token && token != "moves")
-            sfen += token + " ";
-    else
-        return;
-#else
     // 💡 この"sfen"という文字列は省略可能にしたいので
     //     Stockfishのコードを少し工夫して書き換える。
     else
@@ -1112,7 +1201,6 @@ void USIEngine::position(std::istringstream& is) {
         while (is >> token && token != "moves")
             sfen += token + " ";
     }
-#endif
 
     std::vector<std::string> moves;
 
@@ -1120,10 +1208,15 @@ void USIEngine::position(std::istringstream& is) {
     while (is >> token)
         moves.push_back(token);
 
-    auto err = engine.set_position(sfen, moves);
+    return fromStartpos ? engine.set_position_from_startpos(moves) : engine.set_position(sfen, moves);
+}
+
+void USIEngine::position(std::istringstream& is) {
+    auto err = set_position(engine, is);
     if (err.has_value())
         terminate_on_critical_error(err->what());
 }
+#endif
 
 #if STOCKFISH
 
@@ -1140,25 +1233,30 @@ WinRateParams win_rate_params(const Position& pos) {
                  + 5 * pos.count<ROOK>() + 9 * pos.count<QUEEN>();
 
     // The fitted model only uses data for material counts in [17, 78], and is anchored at count 58.
+    // このモデルのフィッティングには駒の価値合計が17～78のデータだけを使い、58を基準としている。
     double m = std::clamp(material, 17, 78) / 58.0;
 
     // Return a = p_a(material) and b = p_b(material), see github.com/official-stockfish/WDL_model
+    // 駒の価値合計からaとbを求める。詳細はStockfishのWDL_modelを参照。
     constexpr double as[] = {-142.72052667, 372.35176398, -340.71073572, 415.23490212};
     constexpr double bs[] = {5.93832785, 15.61267078, -30.57816876, 69.63866711};
 
-    double a = (((as[0] * m + as[1]) * m + as[2]) * m) + as[3];
-    double b = (((bs[0] * m + bs[1]) * m + bs[2]) * m) + bs[3];
+    double a = ((as[0] * m + as[1]) * m + as[2]) * m + as[3];
+    double b = ((bs[0] * m + bs[1]) * m + bs[2]) * m + bs[3];
 
     return {a, b};
 }
 
 // The win rate model is 1 / (1 + exp((a - eval) / b)), where a = p_a(material) and b = p_b(material).
 // It fits the LTC fishtest statistics rather accurately.
+// 勝率モデルは1 / (1 + exp((a - eval) / b))で、aとbは駒の価値合計から求める。
+// 長時間対局のfishtest統計によく適合する。
 int win_rate_model(Value v, const Position& pos) {
 
     auto [a, b] = win_rate_params(pos);
 
     // Return the win rate in per mille units, rounded to the nearest integer.
+    // 勝率を千分率で求め、最も近い整数に丸めて返す。
     return int(0.5 + 1000 / (1 + std::exp((a - double(v)) / b)));
 }
 }
@@ -1202,6 +1300,8 @@ int USIEngine::to_cp(Value v, const Position& pos) {
     // In general, the score can be defined via the WDL as
     // (log(1/L - 1) - log(1/W - 1)) / (log(1/L - 1) + log(1/W - 1)).
     // Based on our win_rate_model, this simply yields v / a.
+    // 一般にスコアはWDLの勝率Wと敗率Lから上記の式で定義できる。
+    // この勝率モデルでは、結果は単にv / aとなる。
 
     auto [a, b] = win_rate_params(pos);
 
@@ -1228,10 +1328,12 @@ int USIEngine::to_cp(Value v) { return 100 * v / NormalizeToPawnValue; }
 
 #endif
 
-// Square型をUSI文字列に変換する
+#if STOCKFISH
+// チェスのマス表記に変換する。
 std::string USIEngine::square(Square s) {
-	return std::string{ char('a' + file_of(s)), char('1' + rank_of(s)) };
+    return std::string{char('a' + file_of(s)), char('1' + rank_of(s))};
 }
+#endif
 
 // 指し手をUSI文字列に変換する。
 #if STOCKFISH
@@ -1258,7 +1360,7 @@ std::string USIEngine::move(Move m, bool chess960) {
 
 #else
 
-std::string USIEngine::move(Move m /*, bool chess960*/) { return USIEngine::move(m.to_move16()); }
+std::string USIEngine::move(Move m) { return USIEngine::move(m.to_move16()); }
 
 std::string USIEngine::move(Move16 m){
 
@@ -1298,32 +1400,32 @@ std::string USIEngine::move(const std::vector<Move>& moves)
 }
 #endif
 
+#if STOCKFISH
 // string全体を小文字化して返す。
 std::string USIEngine::to_lower(std::string str) {
-	std::transform(str.begin(), str.end(), str.begin(), [](unsigned char c) { return std::tolower(c); });
+    std::transform(str.begin(), str.end(), str.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
 
-	return str;
+    return str;
 }
+#endif
 
-// USIの指し手文字列をMove型の変換する。
-// 合法手でなければMove::noneを返すようになっている。
-// 💡 合法でない指し手の場合、エラーである旨を出力する。
+// USIの指し手文字列をMove型に変換する。
+// やねうら王ではresign、win、null moveの表記も受け付ける。
+// それ以外で合法手に変換できない場合はエラーを出力し、Move::none()を返す。
 #if STOCKFISH
 Move USIEngine::to_move(const Position& pos, std::string str) {
     str = to_lower(str);
-    // ⇨  将棋(USIプロトコル)では、駒打ちの時に大文字と小文字の区別があるので、
-    //	  小文字化して比較することはできない。
 
-    // 全合法手のなかからusi文字列に変換したときにstrと一致する指し手を探してそれを返す
     for (const auto& m : MoveList<ALL>(pos))
         if (str == move(m, pos.is_chess960()))
             return m;
-    // 📝 のコードは大変美しいコードではあるが、
-    //     棋譜を大量に読み込むときに時間がかかるうるのでもっと高速な実装をする。
 
     return Move::none();
 }
 #else
+// 将棋の駒打ちは大文字を使うため、小文字化せずに文字列を変換する。
+// 合法手をすべて文字列化して比較する代わりに、棋譜の大量読み込みに備えて直接変換する。
 Move USIEngine::to_move(const Position& pos, std::string str) {
 
 	if (str == "resign")
@@ -1336,12 +1438,12 @@ Move USIEngine::to_move(const Position& pos, std::string str) {
 	if (str == "0000" || str == "null" || str == "pass")
 		return Move::null();
 
-	// usi文字列を高速にmoveに変換するやつがいるがな..
+	// USI文字列をMove16に変換してから、局面の駒情報を補う。
 	Move move = pos.to_move(to_move16(str));
 
 	// 現在の局面に至る手順として歩の不成が与えられることはあるので、
 	// pseudo_legal_s<true>()で判定する。
-	if (pos.pseudo_legal_s<true>(move) && pos.legal(move))
+	if (move.is_ok() && pos.pseudo_legal_s<true>(move) && pos.legal(move))
 		return move;
 
 	// 入力に非合法手が含まれていた。エラーとして出力すべき。
@@ -1350,16 +1452,28 @@ Move USIEngine::to_move(const Position& pos, std::string str) {
 	return Move::none();
 }
 
-// USI形式から指し手への変換。本来この関数は要らないのだが、
-// 棋譜を大量に読み込む都合、この部分をそこそこ高速化しておきたい。
-// やねうら王、独自追加。
+// USI形式のマス表記をSquareに変換する。変換できなければSQ_NBを返す。
+static Square usi_to_sq(char f, char r) {
+    File file = toFile(f);
+    Rank rank = toRank(r);
+
+    if (is_ok(file) && is_ok(rank))
+        return file | rank;
+
+    return SQ_NB;
+}
+
+// USI形式の通常の指し手をMove16に変換する。局面を参照せず、合法性は確認しない。
+// 定跡や棋譜の読み込みにも使う。変換できない場合はMove16::none()を返す。
 Move16 USIEngine::to_move16(const std::string& str)
 {
 	Move16 move = Move16::none();
 
 	{
-		// さすがに3文字以下の指し手はおかしいだろ。
-		if (str.length() <= 3)
+		// 通常手は4文字、成りは末尾に '+' を付けた5文字。
+		if (str.length() != 4 && str.length() != 5)
+			goto END;
+		if (str.length() == 5 && (str[4] != '+' || str[1] == '*'))
 			goto END;
 
 		Square to = usi_to_sq(str[2], str[3]);
@@ -1372,7 +1486,7 @@ Move16 USIEngine::to_move16(const std::string& str)
 		if (!drop)
 		{
 			Square from = usi_to_sq(str[0], str[1]);
-			if (is_ok(from))
+			if (is_ok(from) && from != to)
 				move = promote ? make_move_promote16(from, to) : make_move16(from, to);
 		}
 		else
@@ -1390,26 +1504,6 @@ END:
 	return move;
 }
 
-// USIの指し手文字列などに使われている盤上の升を表す文字列をSquare型に変換する
-// 変換できなかった場合はSQ_NBが返る。高速化のために用意した。
-Square USIEngine::usi_to_sq(char f, char r) {
-    File file = toFile(f);
-    Rank rank = toRank(r);
-
-    if (is_ok(file) && is_ok(rank))
-        return file | rank;
-
-    return SQ_NB;
-}
-
-// USIプロトコルのマス目文字列をSquare型に変換する。
-// 変換できない文字である場合、SQ_NBを返す。
-Square USIEngine::to_square(const std::string& str) {
-    if (str.size() != 2)
-        return SQ_NB;
-    return usi_to_sq(str[0], str[1]);
-}
-
 #endif
 
 void USIEngine::on_update_no_moves(const Engine::InfoShort& info) {
@@ -1421,25 +1515,24 @@ void USIEngine::on_update_full(const Engine::InfoFull& info, bool showWDL) {
 #else
 void USIEngine::on_update_full(const Engine::InfoFull& info) {
 #endif
-
-	std::stringstream ss;
+    std::stringstream ss;
 
     ss << "info";
 
 #if STOCKFISH
-	ss << " depth " << info.depth                 //
+    ss << " depth " << info.depth                 //
        << " seldepth " << info.selDepth           //
        << " multipv " << info.multiPV             //
        << " score " << format_score(info.score);  //
 #else
 
-	ss << " depth " << info.depth;
+    ss << " depth " << info.depth;
 
-	// selDepthは、非0の時のみ出力する。(定跡にhitして出力されると見づらい)
+    // selDepthは、非0の時のみ出力する。(定跡にhitして出力されると見づらい)
     if (info.selDepth)
         ss << " seldepth " << info.selDepth;
 
-	ss << " multipv " << info.multiPV             //
+    ss << " multipv " << info.multiPV             //
        << " score " << format_score(info.score);  //
 #endif
 
@@ -1455,17 +1548,16 @@ void USIEngine::on_update_full(const Engine::InfoFull& info) {
        << " nps " << info.nps            //
        << " hashfull " << info.hashfull  //
 #if STOCKFISH
-       << " tbhits " << info.tbHits  //
+       << " tbhits " << info.tbHits      //
 #endif
-       << " time " << info.timeMs  //
-       << " pv " << info.pv;       //
+       << " time " << info.timeMs        //
+       << " pv " << info.pv;             //
 
     sync_cout << ss.str() << sync_endl;
 }
 
 void USIEngine::on_iter(const Engine::InfoIter& info) {
-
-	std::stringstream ss;
+    std::stringstream ss;
 
     ss << "info";
     ss << " depth " << info.depth                     //
@@ -1476,7 +1568,6 @@ void USIEngine::on_iter(const Engine::InfoIter& info) {
 }
 
 void USIEngine::on_bestmove(std::string_view bestmove, std::string_view ponder) {
-
     sync_cout << "bestmove " << bestmove;
     if (!ponder.empty())
         std::cout << " ponder " << ponder;
@@ -1504,23 +1595,13 @@ Value USIEngine::cp_to_value(int v) {
 // "isready"コマンドのhandler
 void USIEngine::isready() {
 
-	auto& options = engine.get_options();
-
-	// 🌈 カレントフォルダに"engine_options.txt"があれば
-    //    それをオプションとしてOptions[]の値をオーバーライドする機能。
-    options.read_engine_options("engine_options.txt");
-
-    // 🌈 EvalDirにある"eval_options.txt"も読み込みたい。
-
-	// "EvalDir"オプションが生えているなら..
-	if (options.count("EvalDir"))
-    {
-        const auto eval_options_path = path_from_utf8(options["EvalDir"]) / "eval_options.txt";
-        options.read_engine_options(eval_options_path.u8string());
-    }
+    engine.read_option_files();
 
 	// Engineの派生classのisready()を呼び出す。
     engine.isready();
+    // エンジンが局面を再初期化することがあるため、以前の巻き戻し状態を破棄する。
+    stochastic_ponder_rewound = false;
+
 }
 
 // "moves"コマンドのhandler
@@ -1693,160 +1774,6 @@ void test_cmd(IEngine& engine, std::istringstream& is) {
 
 
 
-// namespace USI内のUnitTest。
-void USIEngine::UnitTest(Test::UnitTester& tester, IEngine& engine) {
-    auto section1 = tester.section("USI");
-
-    Position  pos;
-    StateInfo si;
-
-    // 平手初期化
-    auto hirate_init = [&] { pos.set_hirate(&si); };
-
-    // SFEN文字列でのPosition初期化
-    auto sfen_init = [&](const std::string& sfen) { pos.set(sfen, &si); };
-
-    {
-        auto section2 = tester.section("to_move()");
-        {
-            //auto section3 = tester.section("unpromoted pawn move");
-
-            sfen_init("2sgkgs2/9/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1");
-
-            auto moves =
-              "6a5b 1g1f 4a3b 1f1e 3a2b 2g2f 2c2d 7g7f 3b2c 2f2e 2d2e 2h2e P*2d 2e9e 7a8b 8h6f 8c8d 3i3h 5b6b 7i6h 6b7b 9e9f 7b8c 6h7g 7c7d 7f7e 7d7e 7g8f 8b7c 1e1d 1c1d 8f7e P*7d 7e8f 5a5b P*7b 5b6b 7b7a+ 6b7a P*7e 7a6b 7e7d 7c7d 8f9e P*7e 9f8f 8d8e 8f9f 5c5d 5g5f 6c6d 5f5e 6b6c 5e5d 6c5d 8i7g 6d6e 6f5g 2c3d 6i7h 3d4e 4g4f P*5f 5g6h 4e5e 3h4g 6e6f 4f4e 9c9d 9e9d 8c8d 6g6f P*9e 9d9c 8d9d P*5g 9e9f P*2c 2b2c 5g5f 5e4e P*4f 4e4d 4f4e 4d4e 9c8b 7e7f 7g6e 7d7e P*4f 4e4d 4f4e 4d4e 7h6g R*8i 5i4h 8i9i+ P*4f 4e4d 4f4e 4d4e 6e7c+ 4c4d 7c7d 9d8d 7d8d 7e8d 4g4f 4e4f 6h4f L*4e 6g5g 4e4f 5g4f 5d4c 5f5e P*5c G*2b 2c3d L*5i 4d4e 4f3f 4e4f 3f4f P*4e 4f3f 4e4f 3f4f P*4e 4f3f 4e4f 3f4f P*4e 4f3f 4e4f 3f4f P*4e 4f3f 4e4f 3f4f P*4e 4f3f N*4d 4h3h 4d3f 3g3f 4e4f P*2g S*4g 3h2h 4g3f P*4d 4c4d P*4h 2d2e P*3g 3f2g 2h2g 2e2f 2g2f 3d3e 2f2e G*2d 2e1f 1d1e 1f1g P*2f N*3f 3e3f 3g3f B*2g S*3h 2g3f+ 1g2h N*3e S*1h 2f2g+ 1h2g 3e2g+ 3h2g 3f6c N*3f 4d3d 3f2d P*2f 2g2f S*2g 2h3i P*2h G*3g 2h2i+ 3i2i P*2h 2i3i N*5g 3g4f 5g4i+ 3i4i G*6h P*7i 9i7i G*5h 6h5h 4i5h 7i7h G*6h G*6g 5h4g 7h6h N*3f G*5g 4g3g 6h4h 3g2g 4h4f P*3g 3d4e S*3e 4f4g P*4i 4e5f 4i4h 4g4h 5i5g 5f5g 1i1e 5g5h 2g1f 5h5i P*4f 4h4i 1e1c+ 4i5h 1f1e 5h4g G*3i 4g5h 8b7a+ 6c6d 1e1d 6d5e 8g8f 8e8f P*8g 8f8g";
-            // ↑この局面、最後の8f8gが歩の不成だが、これがUSI::to_move()で非合法手扱いされないかをテストする。
-            // cf. https://github.com/yaneurao/YaneuraOu/issues/190
-
-            std::istringstream is(moves);
-            std::string        token;
-            bool          fail = false;
-
-            StateInfo si[512];
-            while (is >> token)
-            {
-                Move m = USIEngine::to_move(pos, token);
-                if (m == Move::none())
-                    fail = true;
-
-                pos.do_move(m, si[pos.game_ply()]);
-            }
-
-            tester.test("pawn's unpromoted move", !fail);
-        }
-    }
-}
-
-// TODO : 🚧 工事中 🚧
-
-#if 0
-
-// ユーザーの実験用に開放している関数。
-// USI拡張コマンドで"user"と入力するとこの関数が呼び出される。
-// "user"コマンドの後続に指定されている文字列はisのほうに渡される。
-void user_test(Position& pos, std::istringstream& is);
-
-#if defined(ENABLE_TEST_CMD)
-	void generate_moves_cmd(Position& pos);
-#endif
-
-#if defined(USE_MATE_DFPN)
-// "mate"コマンド
-void mate_cmd(Position& pos, std::istream& is);
-#endif
-
-
-// "gameover"コマンドに対するハンドラ
-#if defined(USE_GAMEOVER_HANDLER) || defined(YANEURAOU_ENGINE_DEEP)
-void gameover_handler(const string& cmd);
-#endif
-
-// --------------------
-//   USI parse helper
-// --------------------
-
-// "ponderhit"に"go"で使うようなwtime,btime,winc,binc,byoyomiが書けるような拡張。(やねうら王独自拡張。USI拡張プロトコル)
-// 何かトークンを処理したらこの関数はtrueを返す。
-bool parse_ponderhit(istringstream& is, Search::LimitsType& limits)
-{
-	string token;
-	bool token_processed = false;
-
-	while (is >> token)
-	{
-		// 何かトークンを処理したらこの関数はtrueを返す。
-		token_processed = true;
-
-		// 先手、後手の残り時間。[ms]
-		if (token == "wtime")     is >> limits.time[WHITE];
-		else if (token == "btime")     is >> limits.time[BLACK];
-
-		// フィッシャールール時における時間
-		else if (token == "winc")      is >> limits.inc[WHITE];
-		else if (token == "binc")      is >> limits.inc[BLACK];
-
-		// "go rtime 100"だと100～300[ms]思考する。
-		else if (token == "rtime")     is >> limits.rtime;
-
-		// 秒読み設定。
-		else if (token == "byoyomi") {
-			TimePoint t = 0;
-			is >> t;
-
-			// USIプロトコルでは、これが先手後手同じ値だと解釈する。
-			limits.byoyomi[BLACK] = limits.byoyomi[WHITE] = t;
-		}
-	}
-	return token_processed;
-}
-
-
-// --------------------
-// 🌈 USI拡張コマンド 🌈
-// --------------------
-
-// --------------------
-//   やねうら王独自
-// --------------------
-
-
-// スコアを歩の価値を100として正規化して出力する。
-//   MATEではないスコアなら"cp x"のように出力する。
-//   MATEのスコアなら、"mate x"のように出力する。
-std::string USIEngine::value(Value v)
-{
-	ASSERT_LV3(-VALUE_INFINITE < v && v < VALUE_INFINITE);
-
-	std::stringstream ss;
-
-	// 置換表上、値が確定していないことがある。
-	if (v == VALUE_NONE)
-		ss << "none";
-	else if (std::abs(v) < VALUE_MATE_IN_MAX_PLY)
-		//s << "cp " << v * 100 / int(Eval::PawnValue);
-		ss << "cp " << USIEngine::to_cp(v);
-	/*
-    else if (abs(v) <= VALUE_TB)
-    {
-        const int ply = VALUE_TB - std::abs(v);  // recompute ss->ply
-        ss << "cp " << (v > 0 ? 20000 - ply : -20000 + ply);
-    }
-	*/
-	else if (v == -VALUE_MATE)
-		// USIプロトコルでは、手数がわからないときには "mate -"と出力するらしい。
-		// 手数がわからないというか詰んでいるのだが…。これを出力する方法がUSIプロトコルで定められていない。
-		// ここでは"-0"を出力しておく。
-		// ※　ShogiGUIだと、これで"+詰"と出力されるようである。
-		ss << "mate -0";
-	else
-		ss << "mate " << (v > 0 ? VALUE_MATE - v : -VALUE_MATE - v);
-
-	return ss.str();
-}
-
-
-
-#endif
 
 #if defined(__EMSCRIPTEN__)
 // --------------------
@@ -1857,11 +1784,58 @@ namespace {
 // wasm_keep_alive()で保持するインスタンス。プロセス終了まで解放しない。(理由はusi.hを参照)
 std::unique_ptr<IEngine>   wasm_engine;
 std::unique_ptr<USIEngine> wasm_usi;
+
+#if defined(USER_ENGINE) || defined(YANEURAOU_MATE_ENGINE) || defined(YANEURAOU_ENGINE_DEEP)
+// 汎用プールの待機をブラウザのメインスレッドで行わないよう、
+// USIコマンドを専用スレッドで直列に実行する。
+class WasmCommandDispatcher {
+   public:
+    explicit WasmCommandDispatcher(USIEngine& usi) : usi(usi) {
+        std::thread([this] { run(); }).detach();
+    }
+
+    int submit(const std::string& cmd) {
+        std::unique_lock<std::mutex> lock(mutex, std::try_to_lock);
+        if (!lock.owns_lock() || busy)
+            return 1; // JS側で同じコマンドを再送する。
+        busy = true;
+        command = cmd;
+        cv.notify_one();
+        return 0;
+    }
+
+   private:
+    void run() {
+        for (;;) {
+            std::unique_lock<std::mutex> lock(mutex);
+            cv.wait(lock, [this] { return command.has_value(); });
+            auto cmd = std::move(*command);
+            command.reset();
+            lock.unlock();
+            usi.exec_command_from_js(cmd);
+            lock.lock();
+            busy = false;
+        }
+    }
+
+    USIEngine& usi;
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::optional<std::string> command;
+    bool busy = false;
+};
+
+// WorkerとUSIEngineはWasmインスタンスの終了まで生存させる。
+WasmCommandDispatcher* wasm_dispatcher = nullptr;
+#endif // 汎用プールを使うエンジン
 }  // namespace
 
 void wasm_keep_alive(std::unique_ptr<IEngine> engine, std::unique_ptr<USIEngine> usi) {
     wasm_engine = std::move(engine);
     wasm_usi    = std::move(usi);
+#if defined(USER_ENGINE) || defined(YANEURAOU_MATE_ENGINE) || defined(YANEURAOU_ENGINE_DEEP)
+    wasm_dispatcher = new WasmCommandDispatcher(*wasm_usi);
+#endif // 汎用プールを使うエンジン
 }
 
 USIEngine* wasm_usi_instance() { return wasm_usi.get(); }
@@ -1879,11 +1853,15 @@ int USIEngine::exec_command_from_js(const std::string& cmd) {
 EMSCRIPTEN_KEEPALIVE extern "C" int usi_command(const char* c_cmd) {
     USIEngine* usi = wasm_usi_instance();
 
-    // engine_main()が未実行。JS側に再送してもらう。
+    // 起動処理が未完了。JS側に再送してもらう。
     if (usi == nullptr)
         return 1;
 
+#if defined(USER_ENGINE) || defined(YANEURAOU_MATE_ENGINE) || defined(YANEURAOU_ENGINE_DEEP)
+    return wasm_dispatcher ? wasm_dispatcher->submit(c_cmd) : 1;
+#else
     return usi->exec_command_from_js(std::string(c_cmd));
+#endif // 汎用プールを使うエンジン
 }
 #endif
 

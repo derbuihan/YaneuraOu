@@ -5,6 +5,7 @@
 #if defined(YANEURAOU_ENGINE_DEEP)
 
 #include <mutex>
+#include <vector>
 #include "../../position.h"
 #include "../../mate/mate.h"
 
@@ -30,6 +31,7 @@ class UctSearcherGroup
 {
 public:
 	UctSearcherGroup() :  threads(0) , gpu_id(-1) , policy_value_batch_maxsize(0){}
+	~UctSearcherGroup();
 
 	// 初期化
 	// "isready"に対して呼び出される。
@@ -40,7 +42,8 @@ public:
 	//   gpu_id                     : このインスタンスに紐付けられているGPU ID
 	//   policy_value_batch_maxsize : このインスタンスが生成したスレッドがNNのforward()を呼び出す時のbatchsize
 	void Initialize(const std::string& model_path, const std::string& model_architecture,
-	                const int new_thread, const int gpu_id, const int policy_value_batch_maxsize);
+	                const int new_thread, const int gpu_id, const int policy_value_batch_maxsize,
+	                bool enable_cuda_graph, const std::string& model_fingerprint);
 
 	// ニューラルネットのforward() (順方向の伝播 = 推論)を呼び出す。
 	void nn_forward(const int slot_id, const int batch_size, PType* p1, PType* p2, NN_Input1* x1, NN_Input2* x2, NN_Output_Policy* y1, NN_Output_Value* y2)
@@ -60,9 +63,7 @@ public:
 
 	// 各探索スレッドは探索開始時に(nn_forward()の呼び出しまでに)、この関数を呼び出してスレッドとGPUとを紐付けないといけない。
 	void set_device() { nn->set_device(gpu_id); }
-
-	// 同一デバイスのスレッド間でバッチ収集を直列化する。
-	std::unique_lock<std::mutex> acquire_gather_lock() { return std::unique_lock<std::mutex>(mutex_gather); }
+	bool cuda_graph_enabled() const { return use_cuda_graph; }
 
 	// やねうら王では、スレッドの生成～解体はThreadクラスが行うので、これらはコメントアウト。
 
@@ -111,6 +112,7 @@ private:
 
 	// ニューラルネット
 	std::shared_ptr<Eval::dlshogi::NN> nn;
+	bool use_cuda_graph = false;
 
 	// このインスタンスが生成したスレッドがNNのforward()を呼び出す時のbatchsize
 	// Initialize()で引数として渡される。
@@ -118,7 +120,6 @@ private:
 
 	// ↑のnnにアクセスする時のmutex
 	std::mutex mutex_gpu;
-	std::mutex mutex_gather;
 
 	// --- やねうら王独自拡張
 
@@ -128,6 +129,7 @@ private:
 
 	// nnが保持している入力特徴量仕様。
 	std::string model_architecture;
+	std::string model_fingerprint;
 };
 
 #if defined(ENABLE_NN_CACHE)
@@ -154,15 +156,9 @@ struct NodeVisitor {
 	// 訪問してきたNode
 	NodeTrajectories trajectories;
 
-	// leaf nodeでのvalue_win。(これを辿ってきたNodeに対して符号を反転させながら伝播させていく)
-	// Eval()したときに、NNから返ってきたこの局面のvalue(期待勝率)の値。
-	// ただし詰み探索などで子ノードから伝播した場合、以下の定数をとることがある。
-	// ・このノードで勝ちなら      VALUE_WIN   // 子ノードで一つでもVALUE_LOSEがあればその指し手を選択するので       VALUE_WIN
-	// ・このノードで負けなら      VALUE_LOSE  // 子ノードがすべてVALUE_WINであればどうやってもこの局面では負けなのでVALUE_LOSE
-	// ・このノードで引き分けなら、VALUE_DRAW
-	// 備考) RepetitionWin (連続王手の千日手による反則勝ち) , RepetitionSuperior(優等局面)の場合も、VALUE_WINに含まれる。
-	//       RepetitionLose(連続王手の千日手による反則負け) , RepetitionSuperior(劣等局面)の場合も、VALUE_LOSEに含まれる。
-	// この変数は、UctSearcher::SelectMaxUcbChild()を呼び出した時に、子ノードを調べて、その結果が代入される。
+	// 末端局面の手番側から見た期待勝率。EvalNode()または推論キャッシュから受け取る。
+	// バックアップでは、手番が変わるたびに1.0f - valueとして親へ伝播する。
+	// 勝敗フラグVALUE_WIN/LOSE/DRAWはここに格納せず、ChildNodeのMove上位ビットに保持する。
 	float value_win;
 };
 
@@ -172,6 +168,7 @@ struct NodeVisitor {
 struct BatchElement {
 	Node*	node;       // どのNodeに対するEvalNode()なのか。
 	Color	color;      // その時の手番
+	int inference_row; // Same-position entries in a batch share one inference row.
 
 #if defined(USE_POLICY_BOOK)
 	HASH_KEY key;       // この局面のhash key
@@ -182,7 +179,7 @@ struct BatchElement {
 #endif
 
 	// 通常の探索では、このポインターはNodeVisitor::value_win を指している。
-	float* value_win; // leaf nodeでのvalue_winの値(これを辿ってきたNodeに対して符号を反転させながら伝播させていく)
+	float* value_win; // 末端の手番側の期待勝率の書き戻し先。親へは1.0f - valueとして伝播する。
 };
 
 // UCT探索を行う、それぞれのスレッドを表現する。
@@ -208,12 +205,19 @@ public:
 
 		packed_features1 = grp->gpu_memalloc<PType>(packed_input1_byte_count(policy_value_batch_maxsize));
 		packed_features2 = grp->gpu_memalloc<PType>(packed_input2_byte_count(policy_value_batch_maxsize));
+#if defined(UNPACK_CUDA)
+		// TensorRT expands packed inputs on the GPU; no expanded host buffers are needed.
+		features1 = nullptr;
+		features2 = nullptr;
+#else
 		features1 = grp->gpu_memalloc<NN_Input1>(input1_element_count(policy_value_batch_maxsize));
 		features2 = grp->gpu_memalloc<NN_Input2>(input2_element_count(policy_value_batch_maxsize));
+#endif
 		y1        = grp->gpu_memalloc<NN_Output_Policy>(policy_value_batch_maxsize);
 		y2        = grp->gpu_memalloc<NN_Output_Value >(policy_value_batch_maxsize);
 
 		policy_value_batch = new BatchElement[policy_value_batch_maxsize];
+		inference_keys.reserve(policy_value_batch_maxsize);
 
 #ifdef MAKE_BOOK
 		policy_value_book_key = new HASH_KEY[policy_value_batch_maxsize];
@@ -227,7 +231,7 @@ public:
 		mt(std::move(o.mt)),
 		packed_features1(o.packed_features1),packed_features2(o.packed_features2),
 		features1(o.features1),features2(o.features2),y1(o.y1),y2(o.y2),
-		mate_solver(std::move(o.mate_solver))
+		mate_solver(std::move(o.mate_solver)), gps_leaf_active(o.gps_leaf_active)
 	{
 		o.packed_features1 = nullptr;
 		o.packed_features2 = nullptr;
@@ -239,12 +243,12 @@ public:
 	}
 
 	~UctSearcher() {
-		if (features1) // move counstructorによって解体後でないことをチェック
+		if (packed_features1) // move constructorによって解体後でないことをチェック
 		{
 			grp->gpu_memfree<PType           >(packed_features1);
 			grp->gpu_memfree<PType           >(packed_features2);
-			grp->gpu_memfree<NN_Input1       >(features1);
-			grp->gpu_memfree<NN_Input2       >(features2);
+			if (features1) grp->gpu_memfree<NN_Input1>(features1);
+			if (features2) grp->gpu_memfree<NN_Input2>(features2);
 			grp->gpu_memfree<NN_Output_Policy>(y1);
 			grp->gpu_memfree<NN_Output_Value >(y2);
 
@@ -264,7 +268,7 @@ public:
 
 	// leaf node用の詰め将棋ルーチンの初期化(alloc)を行う。"isready"に対して行う。
 	// ※　SetLimits()が"go"に対してしか呼び出されていないからmax_moves_to_drawは未確定なのでここで設定するわけにはいかない。
-	void InitMateSearcher(const SearchOptions& options);
+	void InitMateSearcher(const SearchOptions& options, YaneuraOu::Mate::GpsDfpn::SharedMateTable* shared);
 
 	// "go"に対して探索を開始する時に呼び出す。
 	// "go"に対してしかmax_moves_to_drawは未確定なので、それが確定してから呼び出す。
@@ -281,21 +285,21 @@ private:
 
 	// UCT探索を行う関数
 	// 1回の呼び出しにつき, 1プレイアウトする。
-	// (leaf nodeで呼び出すものとする)
+	// 探索開始ノードから呼び、子へ再帰して末端まで辿る。
 	//   pos          : UCT探索を行う開始局面
 	//   current      : UCT探索を行う開始局面
 	//   visitor      : 探索開始局面(tree.GetCurrentHead())から、currentに至る手順。あるNodeで何番目のchildを選択したかという情報。
 	//
-	// 返し値 : currentの局面の期待勝率を返すが、以下の特殊な定数を取ることがある。
+	// 返し値 : currentの親側から見た期待勝率。以下の特殊な定数を返す場合もある。
 	//   QUEUING      : 評価関数を呼び出した。(呼び出しはqueuingされていて、完了はしていない)
 	//   DISCARDED    : 他のスレッドがすでにこのnodeの評価関数の呼び出しをしたあとであったので、何もせずにリターンしたことを示す。
 	//
 	float UctSearch(Position* pos, ChildNode* parent, Node* current, NodeVisitor& visitor);
 
-	//  UCBが最大となる子ノードのインデックスを返す関数
-	//    pos     : 調べたい局面
-	//    current : 調べたい局面
-	//  current->value_winに、子ノードを調べた結果が代入される。
+	// UCBが最大となる子ノードのインデックスを返す。
+	// parent : currentへ至る親側のedge。currentがルートならnullptr。
+	// current : 子ノードを選択する対象。
+	// 子の勝敗からcurrentの結果が確定した場合は、parentの勝敗フラグも更新する。
 	ChildNumType SelectMaxUcbChild(ChildNode* parent, Node* current);
 
 	// Evaluateを呼び出すリスト(queue)に追加する。
@@ -339,6 +343,7 @@ private:
 	// EvalNode()ごとにどのNodeとColorから呼び出されたのかを記録しておく配列
 	// NNから返し値がもらえた時に、ここに記録されているNodeについて、その情報を更新する。
 	BatchElement* policy_value_batch;
+	std::vector<HASH_KEY> inference_keys;
 
 #ifdef MAKE_BOOK
 	HASH_KEY* policy_value_book_key;
@@ -356,6 +361,7 @@ private:
 
 	// leaf node用のdf-pn solver
 	Mate::Dfpn::MateDfpnSolver mate_solver;
+    bool gps_leaf_active = false;
 };
 
 // 訪問回数が最大の子ノードを選択

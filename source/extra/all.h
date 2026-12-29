@@ -10,14 +10,19 @@
 #include <fstream>
 
 #include "../types.h"
+#include "../attacks.h"
 #include "../bitboard.h"
 #include "../position.h"
 #include "../search.h"
+#if defined(YANEURAOU_ENGINE)
 #include "../thread.h"
+#endif // defined(YANEURAOU_ENGINE)
+#include "generic_thread.h"
 #include "../misc.h"
 #include "../tt.h"
 #include "../usi.h"
 #include "long_effect.h"
+#include "sfen_packer.h"
 #include "../book/book.h"
 #include "../mate/mate.h"
 #include "../evaluate.h"

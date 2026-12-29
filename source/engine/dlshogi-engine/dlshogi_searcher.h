@@ -4,7 +4,11 @@
 
 #if defined(YANEURAOU_ENGINE_DEEP)
 
+#include <deque>
+#include <memory>
 #include <mutex>
+#include <string>
+#include <vector>
 
 #include "../../position.h"
 #include "../../book/book.h"
@@ -13,7 +17,10 @@
 #include "../../timeman.h"
 #include "dlshogi_types.h"
 #include "SearchOptions.h"
+#include "SearchLimits.h"
 #include "PvMateSearch.h"
+
+namespace YaneuraOu::Generic { class ThreadPool; }
 
 // dlshogiの探索部で構造体化・クラス化されていないものを集めたもの。
 
@@ -26,80 +33,17 @@ namespace dlshogi {
 	class UctSearcherGroup;
 	class SearchInterruptionChecker;
 	class DlshogiSearcher;
-    class FukauraOuEngine;
 
-	// 探索したノード数など探索打ち切り条件を保持している。
-	// ※　dlshogiのstruct po_info_t。
-	//     dlshogiではglobalになっていた探索条件に関する変数もこの構造体に含めている。
-	struct SearchLimits
-	{
-		// --- ↓今回のgoコマンド後に決定した値
-
-		// 探索を打ち切る探索ノード数
-		// 探索したノード数
-		// 0 なら制限されていない。これが0以外の時は、↓↓の項目が有効。
-		NodeCountType nodes_limit = 0;
-
-		// 探索している時間を計測する用のtimer
-		// 探索開始時にresetされる。
-		// →　やねうら王ではtime_managerで行うので削除。
-		//Timer begin_time;
-
-		// 持ち時間制御用
-		TimeManagement time_manager;
-
-		// 思考時間の延長が可能なのか。
-		// ※　思考時間が固定ではなく、ノード数固定でもないなら、探索の状況によっては時間延長してもよい。
-		//bool extend_time;
-		// →　やねうら王のtime managerを用いるので不要。
-
-		// 思考時間固定
-		// movetimeが反映される。これはgoコマンドの時に付与されているmovetimeの値。
-		// 0なら、movetimeによる思考時間制限はない。
-		TimePoint movetime;
-
-		// "go infinite"されているか。("stop"がくるまで思考を継続する)
-		bool infinite;
-
-		// -- 探索開始局面の情報
-
-		// 今回の探索のrootColor
-		// ※　draw_valueなどの実装のためにこここに持っておく必要がある。
-		Color root_color;
-
-		// 探索開始局面
-		// hashfullの計測用にここに持っておく必要がある。
-		Node* current_root;
-
-		// --- ↓これだけ探索中に書き換える。(増えていく) 
-		
-		// 現在の探索ノード数
-		// これは"go","go ponder"に対してゼロに初期化される。
-		// 前回、rootの局面に対して訪問していた回数は考慮されない。
-		std::atomic<NodeCountType> nodes_searched;
-
-		// 探索停止フラグ。これがtrueになれば探索は強制打ち切り。
-		// →　やねうら王では使わない。Threads.stopかsearch_limits.interruptionを使う。
-		//std::atomic<bool> uct_search_stop;
-
-		// 最後にPVを出力した時刻(begin_time相対)
-		TimePoint last_pv_print;
-
-		// ponder mode("go ponder"コマンド)でsearch()が呼び出されているかのフラグ。
-		// これがtrueのときは探索は"bestmove"を返すのを"stop"が来るまで待機しなければならない。
-		// →　やねうら王では、Threads.main()->ponderを用いるのでこのフラグは使わない。
-		//bool pondering;
-
-		// 中断用フラグ
-		// これがtrueになると全スレッドは探索を終了する。
-		// この停止のためのチェックは、SearchInterruptionCheckerが行う。
-		std::atomic<bool> interruption;
-
-		// 現在のrootの対局開始からの手数
-		int game_ply;
-
-		// "go ponder"中であるか。
-		std::atomic_bool ponder;
+	// searcherの生成時に渡す参照。構造体自体は一時的に使ってよい。
+	// 参照先はsearcherとそのWorkerより長く生存させる。
+	struct DlshogiSharedState {
+		YaneuraOu::Generic::ThreadPool& threads;
+		const OptionsMap& options;
+		Search::UpdateContext& updates;
+		std::string& gameRootSfen;
+		std::vector<Move>& movesFromGameRoot;
+		Book::BookMoveSelector& book;
+		SearchOptions& searchOptions;
 	};
 
 
@@ -136,20 +80,20 @@ namespace dlshogi {
 	class DlshogiSearcher
 	{
 	public:
-        DlshogiSearcher(FukauraOuEngine& engine);
-		~DlshogiSearcher(){ FinalizeUctSearch(); }
-
-		// 探索で使うエンジンオプションを生やす。
-		void add_options(OptionsMap& options);
+        // Engine本体ではなく、探索に必要な共有状態への参照を渡す。
+        explicit DlshogiSearcher(DlshogiSharedState sharedState);
+		~DlshogiSearcher();
 
 		// GPUの初期化、各UctSearchThreadGroupに属するそれぞれのスレッド数と、各スレッドごとのNNのbatch sizeの設定
 		// "isready"に対して呼び出される。
-		// スレッドの生成ついでに、詰将棋探索系の初期化もここで行う。
+		// 呼び出し前にEngine側で探索・監視スレッドを生成する。
+		// 詰将棋探索系の初期化もここで行う。
 		// model_path         : 読み込むmodel path
 		// model_architecture : 読み込むmodelの入力特徴量仕様
 		// thread_settings    : 各GPU用のスレッド数
         void InitGPU(const std::string& model_path, const std::string& model_architecture,
-                     std::vector<int> thread_settings, int policy_value_batch_maxsize);
+                     std::vector<int> thread_settings, int policy_value_batch_maxsize,
+                     const std::string& model_fingerprint = {});
 
 		// 対局開始時に呼び出されるハンドラ
 		void NewGame();
@@ -177,12 +121,6 @@ namespace dlshogi {
 		// 1手にかける時間取得[ms]
 		//TimePoint GetTimeLimit() const;
 		// →　search_limits.time_limitから取得すればいいか…。
-
-		// 勝率から評価値に変換する際の係数を設定する。
-		// ここで設定した値は、そのままsearch_options.eval_coefに反映する。
-		// 変換部の内部的には、ここで設定した値が1/1000倍されて計算時に使用される。
-		// デフォルトは 756。
-		void SetEvalCoef(const int eval_coef);
 
 		// PV lineの詰み探索の設定
 		// threads : スレッド数
@@ -245,14 +183,17 @@ namespace dlshogi {
 		SearchLimits search_limits;
 
 		// エンジンオプションで設定された値
-		SearchOptions search_options;
+		SearchOptions& search_options;
+
+        // isreadyで生成し、全GPUのleaf探索スレッドが共有する。
+        YaneuraOu::Mate::GpsDfpn::SharedMateTable* leaf_mate_table() const { return leaf_mate_table_.get(); }
 
 		// RootNodeを展開する時に使うmutex。
 		// UCTSearcher::ParallelUctSearch()で用いる。
 		std::mutex mutex_expand;
 
 		// 定跡の指し手を選択するモジュール
-		Book::BookMoveSelector book;
+		Book::BookMoveSelector& book;
 
 		//  探索停止の確認
 		// SearchInterruptionCheckerから呼び出される。
@@ -279,10 +220,16 @@ namespace dlshogi {
 		PolicyBook policy_book;
 #endif
 
-		// 🌈 コンストラクタで渡されたEngine&
-        FukauraOuEngine& engine;
+		// 従来のengine参照は廃止し、探索に必要な共有状態を個別に保持する。
+        YaneuraOu::Generic::ThreadPool& threads;
+        const OptionsMap& options;
+        Search::UpdateContext& updates;
+        std::string& gameRootSfen;
+        std::vector<Move>& movesFromGameRoot;
 
 	private:
+
+        std::unique_ptr<YaneuraOu::Mate::GpsDfpn::SharedMateTable> leaf_mate_table_;
 
 		// Root Node(探索開始局面)を展開する。
 		// generate_all : 歩の不成なども生成する。
@@ -292,10 +239,8 @@ namespace dlshogi {
 		//    返し値 : 探索を延長したほうが良さそうならtrue
 		//bool ExtendTime();
 
-		// 全スレッドでの探索開始
-		void StartThreads();
-		// 探索スレッドの終了(main thread以外)
-		void TeminateThreads();
+		// 補助スレッドに探索の停止を通知し、終了を待つ。
+		void stop_and_wait_helpers();
 
 		// UCT探索を行う、GPUに対応するスレッドグループの集合
 		std::unique_ptr<UctSearcherGroup[]> search_groups;
@@ -325,12 +270,16 @@ namespace dlshogi {
 
 		// 前回のInitGPU時のthread_settings
         std::vector<int>          last_thread_settings;
+		std::string last_model_fingerprint;
+		std::string last_model_architecture;
+		int last_softmax_temperature = -1;
 
 		// ノードのlockに使うmutex
 		MutexPool node_mutexes;
 
 		// PV lineの詰探索用
-		std::vector<PvMateSearcher> pv_mate_searchers;
+		// 稼働中のスレッドが所有元を参照するため、要素のアドレスを維持する。
+		std::deque<PvMateSearcher> pv_mate_searchers;
 	};
 
 	// 探索の終了条件を満たしたかを調べるスレッド

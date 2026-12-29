@@ -1,6 +1,7 @@
 ﻿#include "../types.h"
 #include "../extra/parser.h"
 #include "../extra/system_io.h"
+#include "../extra/sfen_packer.h"
 
 #if defined (ENABLE_MAKEBOOK_CMD)
 
@@ -44,6 +45,7 @@
 #include "book.h"
 #include "peta_shock_solver.h"
 #include "../thread.h"
+#include "../usi.h"
 #include "../position.h"
 #include "../movegen.h"
 #include "../misc.h"
@@ -54,7 +56,7 @@ namespace YaneuraOu {
 
 // ある局面の指し手の配列、std::vector<Move>だとsize_t(64bit環境で8バイト)でcapacityとかsizeとか格納するので
 // 非常にもったいない。定跡のある局面の指し手が255手を超えることはないだろうから1byteでも十分。
-// そこで、size_tではなくint16_tでサイズなどを保持しているvectorのsubsetを用意する。
+// そこで、size_tではなくuint16_tで要素数と容量を保持しているvectorのsubsetを用意する。
 // dataポインタが8バイトなのももったいないが…。これは仕方がないか…。
 
 template <typename T>
@@ -407,16 +409,16 @@ namespace MakeBook2025
 	{
 		// moveの指し手がleaf nodeである場合。
 		BookMove(Move16 move, s16 value, u16 depth) :
-			move(move), vd(ValueDepth(value, depth)), leaf(true) {
+			move(move), leaf(true), vd(ValueDepth(value, depth)) {
 		}
 
 		// moveの指し手がleaf nodeである場合。
 		BookMove(Move16 move, ValueDepth vd):
-			move(move), vd(vd), leaf(true) { }
+			move(move), leaf(true), vd(vd) { }
 
 		// moveの指し手がleaf nodeではない場合。
 		BookMove(Move16 move, BookNodeIndex next) :
-			move(move), next(next), leaf(false) {
+			move(move), leaf(false), next(next) {
 		}
 
 		// 指し手
@@ -729,8 +731,7 @@ namespace MakeBook2025
 					Color stm = (sfen.find('w') != std::string::npos) ? WHITE : BLACK;
 					string white_sfen = stm == WHITE ? sfen : Position::sfen_to_flipped_sfen(sfen);
 
-					StateInfo si;
-					pos.set(white_sfen, &si);
+					pos.set(white_sfen);
 					HASH_KEY white_hash_key = pos.key();
 
 					auto book_node_index = BookNodeIndex(book_nodes.size());
@@ -907,8 +908,8 @@ namespace MakeBook2025
 					string white_sfen = stm == WHITE ? sfen : Position::sfen_to_flipped_sfen(sfen);
 
 					// hashkey_to_indexには後手番の局面のhash keyからのindexを登録する。
-					StateInfo si;
-					pos.set(white_sfen, &si);
+
+					pos.set(white_sfen);
 					HASH_KEY white_hash_key = pos.key();
 					// 元の定跡ファイルにflipした局面は登録されていないものとする。
 					// ⇨  登録されていたら、あとから出現した局面を優先する。
@@ -938,10 +939,9 @@ namespace MakeBook2025
 
 				Parser::LineScanner scanner(line);
 				auto move_str   = scanner.get_text();
-				auto ponder_str = scanner.get_text(); // 使わないがskipはしないといけない。
+				scanner.get_text(); // ponderは使わないが読み飛ばす。
 				auto value      = (s16)std::clamp((int)scanner.get_number(0), BOOK_VALUE_MIN, BOOK_VALUE_MAX);
 				Move16 move16 = (move_str == "none" || move_str == "None" || move_str == "resign") ? Move16::none() : USIEngine::to_move16(move_str);
-				//Move16 ponder = (ponder_str == "none" || ponder_str == "None" || ponder_str == "resign") ? Move16::none() : USI::to_move16(ponder_str);
 
 				// 先手の局面として登録しないといけないので後手番であるなら指し手もflipする。
 				// posは上でblack_sfenが設定されているので先手番になるようにflipされている。
@@ -989,14 +989,14 @@ namespace MakeBook2025
 			const auto& lookup = hashkey_to_index;
 			auto convert = [&](BookNodeIndex i, string sfen, Position& pos, u64& count) {
 				auto& book_node = book_nodes[i];
-				StateInfo si;
+
 
 				// この局面が後手番なら、sfenを先手の局面化する。
 				// 💡: BookNodeは先手の局面で考えている。hashkeyは後手の局面で考えている。
 				if (book_node.color == WHITE)
 					sfen = Position::sfen_to_flipped_sfen(sfen);
 
-				pos.set(sfen, &si);
+				pos.set(sfen);
 				ASSERT_LV3(pos.side_to_move() == BLACK);
 
 				// 元ファイルの定跡DBに登録されていた指し手

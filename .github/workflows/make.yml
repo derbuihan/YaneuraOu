@@ -10,6 +10,44 @@ on:
       - "**"
 
 jobs:
+  check-source-invariants:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v3
+      - run: python3 tools/tests/build/test_stockfish_conditionals.py
+      - run: python3 tools/tests/build/test_makefile.py
+      - run: python3 tools/tests/wasm/test_wasm_build.py
+      - run: python3 tools/tests/engine/test_generic_thread.py
+      - run: python3 tools/tests/engine/test_mate_hash_lifecycle.py
+      - run: python3 tools/tests/engine/test_tt_ownership.py
+      - run: python3 tools/tests/build/test_pgo.py
+      - run: python3 tools/tests/nnue/test_cyf_arch.py
+      - run: python3 tools/tests/nnue/test_sfnn2.py
+
+  mate-instance-smoke:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v3
+      - name: Build and test independent mate engines
+        run: |
+          mkdir -p build
+          make -C source -j2 normal COMPILER=g++ TARGET_CPU=OTHER \
+            YANEURAOU_EDITION=YANEURAOU_MATE_ENGINE MATE_ENGINE_INSTANCE_SMOKE=1 \
+            OBJDIR=../obj/mate-instance TARGET=../build/mate-instance-smoke
+          timeout 30 ./build/mate-instance-smoke
+
+  sfnn-progress-smoke:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v3
+      - name: Build SFNN progress8 engine and test evaluation loading
+        run: |
+          mkdir -p build
+          make -C source -j2 normal COMPILER=g++ TARGET_CPU=OTHER \
+            YANEURAOU_EDITION=YANEURAOU_ENGINE_SFNN_halfkahm2_2304_15_64_k21k21_progress8 \
+            OBJDIR=../obj/sfnn-progress TARGET=../build/sfnn-progress-smoke
+          python3 tools/tests/nnue/sfnn_progress_smoke.py build/sfnn-progress-smoke
+
   build-ubuntu:
     # ubuntu-latest = ubuntu-22.04
     # https://docs.github.com/ja/actions/using-github-hosted-runners/about-github-hosted-runners
@@ -22,7 +60,6 @@ jobs:
           - YANEURAOU_ENGINE_NNUE
           - YANEURAOU_ENGINE_MATERIAL
           - YANEURAOU_MATE_ENGINE
-          - TANUKI_MATE_ENGINE
           - USER_ENGINE
         compiler:
           - clang++-15
@@ -51,7 +88,7 @@ jobs:
           - archcpu: NO_SSE
         include:
           # GRAVITON2
-          - edition: "YANEURAOU_ENGINE_NNUE,YANEURAOU_ENGINE_NNUE_HALFKP_VM_256X2_32_32,YANEURAOU_ENGINE_NNUE_HALFKPE9,YANEURAOU_ENGINE_NNUE_KP256,YANEURAOU_ENGINE_KPPT,YANEURAOU_ENGINE_KPP_KKPT,YANEURAOU_ENGINE_MATERIAL*,YANEURAOU_MATE_ENGINE,TANUKI_MATE_ENGINE,USER_ENGINE"
+          - edition: "YANEURAOU_ENGINE_NNUE,YANEURAOU_ENGINE_NNUE_HALFKP_VM_256X2_32_32,YANEURAOU_ENGINE_NNUE_HALFKPE9,YANEURAOU_ENGINE_NNUE_KP256,YANEURAOU_ENGINE_KPPT,YANEURAOU_ENGINE_KPP_KKPT,YANEURAOU_ENGINE_MATERIAL*,YANEURAOU_MATE_ENGINE,USER_ENGINE"
             compiler: aarch64-linux-gnu-g++
             target: "normal,tournament"
             archcpu: GRAVITON2

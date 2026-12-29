@@ -3,11 +3,14 @@
 
 #include <string>
 #include <vector>
-#include <sstream>
+#include <iosfwd>
 #include <functional>
-#include "../usi.h"
+#include "../usioption.h"
 
 namespace YaneuraOu {
+
+class IEngine;
+
 namespace Test {
 
 	// --------------------
@@ -15,8 +18,8 @@ namespace Test {
 	// --------------------
 
 	// UnitTest用。
-	// "test unit"コマンドで用いる。
-	// 実際の使い方は、normal_test_cmd.cppのunit_test()とPosition::UnitTest()を見ること。
+	// "unittest"コマンドで用いる。
+	// 呼び出し例はtestcmd/unit_test.cppのTest::UnitTest()とPosition::UnitTest()を見ること。
 
 	class UnitTester
 	{
@@ -29,7 +32,7 @@ namespace Test {
 		~UnitTester();
 
 		// Test用のコマンド
-		// 例) tester.test("局面の整合性テストその1",pos.is_ok());
+		// 例) tester.test("局面の整合性テストその1",pos.pos_is_ok());
 		void test(const std::string& message, bool b);
 
 		// Section()を呼び出した時に返す、インスタンス用の型
@@ -58,7 +61,7 @@ namespace Test {
 			return UnitTesterSection(this, section_name);
 		}
 
-		// 各classに実装されたstatic UnitTest(UnitTest&)を呼び出す時に用いる。
+		// 各classに実装されたstatic UnitTest(UnitTester&, IEngine&)等のテスト関数を呼ぶ。
 		// この関数fが呼び出される前にbefore_run()、呼び出された後にafter_run()が呼び出されるので
 		// そこに共通の初期化コードを書いたりできる。(かも)
 		void run(std::function<void(UnitTester&, IEngine& engine)> f);
@@ -69,9 +72,7 @@ namespace Test {
 
 		// それぞれのUnitTestに渡すオプション一式。
 		// 繰り返し回数などをこのパラメーターで設定する。
-		// string->Variant(何でも取れる型)みたいなものがあれば良いだけなのだが、
-		// C++にそういうのはないし、いまやりたいのは、パラメーター名からu64とstringにmapできる程度で良いので
-		// OptionsMapを流用して用いることにする。
+		// 名前付きの数値・文字列を扱うため、OptionsMapを利用する。
 		OptionsMap options;
 
 		IEngine* engine;
@@ -98,6 +99,13 @@ namespace Test {
 	void UnitTest(std::istringstream& is, IEngine& engine);
 
 } // namespace Test
+
+#if defined(ENABLE_TEST_CMD)
+namespace Attacks {
+void test_sliding_attacks(Test::UnitTester& tester);
+}
+#endif
+
 } // namespace YaneuraOu
 
 #endif // UNIT_TEST_H_INCLUDED

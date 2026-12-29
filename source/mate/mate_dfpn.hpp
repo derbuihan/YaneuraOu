@@ -41,7 +41,6 @@
 
 #include <mutex>
 #include "../position.h"
-#include "../thread.h"
 #include "mate_move_picker.h"
 
 namespace YaneuraOu {
@@ -312,7 +311,7 @@ namespace Mate::Dfpn32
 		// このクラスで扱うノード型
 		typedef Node<NodeCountType,MoveOrdering> NodeType;
 
-		NodeManager() :node_index(0), nodes_num(0) {}
+		NodeManager() : nodes_num(0), node_index(0) {}
 
 		// メモリ確保。size_個分Nodeが確保される。
 		void alloc(size_t size_) {
@@ -428,6 +427,7 @@ namespace Mate::Dfpn32
 	class MateDfpnPn : public Mate::Dfpn::MateDfpnSolverInterface
 	{
 	public:
+		using MateDfpnSolverInterface::mate_dfpn;
 		// このクラスで扱うノード型
 		typedef Node<NodeCountType,MoveOrdering> NodeType;
 
@@ -464,6 +464,10 @@ namespace Mate::Dfpn32
 		// alloc()で確保していたメモリを開放する。
 		void release()
 		{
+#if defined(YANEURAOU_MATE_ENGINE)
+			std::lock_guard<std::recursive_mutex> lock(pv_mutex);
+#endif
+			current_root = nullptr;
 			node_manager.release();
 		}
 
@@ -484,15 +488,26 @@ namespace Mate::Dfpn32
 			auto& pos = *const_cast<Position*>(&pos_);
 
 			nodes_searched = 0;
-			this->nodes_limit = (NodeCountType)nodes_limit;
+			// 狭いカウンター型でも大きな指定値が0へ丸まって無制限にならないようにする。
+			this->nodes_limit = static_cast<NodeCountType>(
+			  std::min<u64>(nodes_limit, std::numeric_limits<NodeCountType>::max()));
 			bestmove = Move::none();
 
+			{
+#if defined(YANEURAOU_MATE_ENGINE)
+			// 探索木の作り直しと、別スレッドからのPV取得を同期する。
+			std::lock_guard<std::recursive_mutex> lock(pv_mutex);
+#endif
 			// カウンターのリセットをしておかないと新しいメモリが使えない。
 			node_manager.reset_counter();
 			out_of_memory = false;
+#if defined(YANEURAOU_MATE_ENGINE)
+            stateCapacityExhausted = false;
+#endif
 
 			// RootNodeを展開する。
 			ExpandRoot(pos);
+			}
 
 			// あとはrootから良さげなところを最良優先探索するのを繰り返すだけで解けるのでは…。
 			ParallelSearch(pos);
@@ -510,6 +525,11 @@ namespace Mate::Dfpn32
 				return pick_the_best<true, true, false>(node);
 			}
 
+#if defined(YANEURAOU_MATE_ENGINE)
+            // 履歴容量による打ち切りを、不詰の証明として返さない。
+            if (stateCapacityExhausted)
+                return Move::none();
+#endif
 			// 不詰が証明された
 			if (current_root->pn >= NodeType::DNPN_MATE && current_root->dn == 0)
 				return Move::null();
@@ -524,7 +544,12 @@ namespace Mate::Dfpn32
 		virtual std::vector<Move> get_pv() const { return get_pv<true,false>(); }
 
 		// 現在の探索中のPVを出力する。
-		virtual std::vector<Move> get_current_pv() const { return get_pv<true,true>(); }
+		virtual std::vector<Move> get_current_pv() const {
+#if defined(YANEURAOU_MATE_ENGINE)
+			std::lock_guard<std::recursive_mutex> lock(pv_mutex);
+#endif
+			return get_pv<true,true>();
+		}
 		
 		// 不詰の証明をするPVの取得。
 		// mate_dfpn()がMOVE_NULL(不詰)を返した時に、そのPVを取得する。
@@ -713,7 +738,7 @@ namespace Mate::Dfpn32
 				 // pnはMoveOrdering有りだと 2**16 されていることに注意。
 				 // 残り探索ノード数がpnを上回ると証明不可。不詰は証明できるかもしれないが、不詰の証明はあまり価値がないのでこの状況下ならできなくていいと思う。
 				 // ↑この枝刈りは、やねうらお考案。leaf nodeから呼び出すときに3%ぐらいnps上がる。
-				 && !stop // スレッド停止命令が来たら即座に終了する。
+				 && !stop.load(std::memory_order_acquire) // スレッド停止命令が来たら即座に終了する。
 				)
 			{
 #if 0
@@ -735,11 +760,11 @@ namespace Mate::Dfpn32
 				auto best_child = select_the_best_child<or_node>(node, second_pn2, second_dn2);
 
 				// 一手進めて子ノードに行く
-				StateInfo si;
+
 				Move m = pos.to_move(Move16(u16(u32(best_child->lastMove))));
 				// ⇨ ここ、lastMoveがu32かMove型なので、Move16にしたいのだが、この変換が一発で書けない。
 
-				pos.do_move(m, si);
+				pos.do_move(m);
 
 				// 再帰的に呼び出す。
 				ParallelSearch<!or_node>(pos, best_child ,second_pn2 , second_dn2);
@@ -752,13 +777,13 @@ namespace Mate::Dfpn32
 				// 千日手が絡まずに詰み or 不詰を証明したので、置換表に保存する。
 				if (WithHash && (node->dn == 0 || node->pn == 0) && !node->repeated)
 				{
-					Key key = pos.state()->board_key;
+					Key key = pos.board_key();
 					auto entry = hash_table->first_entry(key, pos.side_to_move());
 
 					// たぶん指し手mでこれを証明したはずなので、これを登録しておく。
 					bool is_mate = node->pn == 0; /* pn == 0はわかったから、その手数(== DNPN_INF - dn)を保存したい */
 					auto ply = is_mate ? (u32)(NodeType::DNPN_INF - node->dn) : (u32)(NodeType::DNPN_INF - node->pn);
-					entry->save(key, root_color , pos.state()->hand , is_mate , ply, m);
+					entry->save(key, root_color , pos.hand_of() , is_mate , ply, m);
 
 #if 0
 					// デバッグ用に証明済みの局面を出力してみる。
@@ -846,6 +871,9 @@ namespace Mate::Dfpn32
 		template <bool or_node>
 		void SummarizeNode(NodeType* node)
 		{
+#if defined(YANEURAOU_MATE_ENGINE)
+			std::lock_guard<std::recursive_mutex> lock(pv_mutex);
+#endif
 			NodeCountType pn = or_node ? NodeType::DNPN_INF : 0                 ;
 			NodeCountType dn = or_node ? 0                  : NodeType::DNPN_INF;
 
@@ -976,7 +1004,10 @@ namespace Mate::Dfpn32
 		template <bool or_node>
 		void ExpandNode(Position& pos, NodeType* node)
 		{
-			pos.in_check() ? ExpandNode<or_node,true>(pos, node) : ExpandNode<or_node,false>(pos, node);
+#if defined(YANEURAOU_MATE_ENGINE)
+			std::lock_guard<std::recursive_mutex> lock(pv_mutex);
+#endif
+			pos.checkers() ? ExpandNode<or_node,true>(pos, node) : ExpandNode<or_node,false>(pos, node);
 
 			nodes_searched++;
 		}
@@ -985,12 +1016,24 @@ namespace Mate::Dfpn32
 		void ExpandNode(Position& pos, NodeType* node)
 		{
 			ASSERT_LV3(node != nullptr && node->child_num == NodeType::CHILDNUM_NOT_INIT);
+#if defined(YANEURAOU_MATE_ENGINE)
+            // 履歴末尾2枠は補助的な詰み判定に残す。深さ制限による結論はTTへ保存しない。
+            if (pos.remaining_state_capacity() <= 2)
+            {
+                stateCapacityExhausted = true;
+                node->set_child(0);
+                node->set_nomate();
+                if (WithHash)
+                    node->repeated = true;
+                return;
+            }
+#endif
 
 			if (WithHash)
 			{
 				// 置換表に登録されていれば、その結論を用いる。
 
-				Key key = pos.state()->board_key;
+				Key key = pos.board_key();
 				auto entry = hash_table->first_entry(key, pos.side_to_move());
 
 				// 置換表の値で証明されたか？
@@ -1016,8 +1059,8 @@ namespace Mate::Dfpn32
 						//  詰みが証明されている局面の情報があるとして、
 						// 　攻め方は、それより手駒が同じか多ければ同様に詰む。
 						//   受け方は、それより手駒が同じか少なければ同様に詰む(詰まされる)。
-						if (   ( or_node && hand_is_equal_or_superior(pos.state()->hand , entry->get_hand()))
-							|| (!or_node && hand_is_equal_or_superior(entry->get_hand() , pos.state()->hand))
+						if (   ( or_node && hand_is_equal_or_superior(pos.hand_of() , entry->get_hand()))
+							|| (!or_node && hand_is_equal_or_superior(entry->get_hand() , pos.hand_of()))
 							)
 						{
 							node->template set_mate<true /* or nodeから見て詰む */>(entry->ply);
@@ -1045,8 +1088,8 @@ namespace Mate::Dfpn32
 						//  不詰が証明されている局面の情報があるとして、
 						// 　攻め方は、それより手駒が同じか少なければ同様に詰まない。
 						//   受け方は、それより手駒が同じか多ければ同様に詰まない
-						if (   ( or_node && hand_is_equal_or_superior(entry->get_hand() , pos.state()->hand))
-							|| (!or_node && hand_is_equal_or_superior(pos.state()->hand , entry->get_hand()))
+						if (   ( or_node && hand_is_equal_or_superior(entry->get_hand() , pos.hand_of()))
+							|| (!or_node && hand_is_equal_or_superior(pos.hand_of() , entry->get_hand()))
 							)
 						{
 							node->set_nomate(entry->ply);
@@ -1115,7 +1158,7 @@ namespace Mate::Dfpn32
 			}
 
 			int plies_from_root = pos.game_ply() - root_game_ply;
-			auto rep = mate_repetition(pos, plies_from_root, MAX_REPETITION_PLY, or_node);
+			auto rep = mate_repetition(pos, plies_from_root, MATE_REPETITION_PLY, or_node);
 
 			// node->init()がand nodeならpn,dnを入れ替えてくれるので場合分け不要。
 
@@ -1143,7 +1186,7 @@ namespace Mate::Dfpn32
 #if 1
 			// このnodeで1手詰めであるなら、その1手だけの子ノードを生成して、このノードにぶら下げておく。
 			// mate_1ply()、王手がかかっていると呼び出せないので、王手がかかっていない時だけ。
-			if (or_node && !pos.in_check())
+			if (or_node && !pos.checkers())
 			{
 				Move mate_move = Mate::mate_1ply(pos);
 				if (mate_move != Move::none())
@@ -1223,7 +1266,11 @@ namespace Mate::Dfpn32
 
 	private:
 		// 探索開始局面
-		NodeType* current_root;
+		NodeType* current_root = nullptr;
+#if defined(YANEURAOU_MATE_ENGINE)
+		// 展開中の部分的な探索木をPV出力から参照しないようにする。
+		mutable std::recursive_mutex pv_mutex;
+#endif
 		Position* root_pos;
 		int root_game_ply; // 探索開始局面のgame_ply。これは、千日手検出の時に必要となる。
 		Color root_color;  // 探索開始局面の手番
@@ -1232,10 +1279,13 @@ namespace Mate::Dfpn32
 		NodeCountType nodes_limit;
 
 		// 探索したノード数
-		std::atomic<NodeCountType> nodes_searched;
+		std::atomic<NodeCountType> nodes_searched{0};
 
 		// new_node()などに失敗した
 		std::atomic<bool> out_of_memory;
+#if defined(YANEURAOU_MATE_ENGINE)
+        std::atomic<bool> stateCapacityExhausted;
+#endif
 
 		// current_rootの局面での詰みの指し手
 		Move bestmove;

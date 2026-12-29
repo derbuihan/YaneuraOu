@@ -1,10 +1,18 @@
 ﻿#include "mate.h"
 #include "../extra/tools.h"
+#if defined(USE_MATE_DFPN)
+#include "gps_dfpn/history_gps_solver.h"
+#endif
+#if defined(YANEURAOU_MATE_ENGINE)
+#include "gps_dfpn/engine_solver.h"
+#endif // defined(YANEURAOU_MATE_ENGINE)
 #if defined (USE_MATE_1PLY)
 #include "../position.h"
 #include "../movegen.h"
 
 namespace YaneuraOu {
+
+using namespace Attacks;
 namespace Mate {
 
 // 1手詰めテーブルの初期化関数
@@ -17,6 +25,41 @@ void init_mate_1ply();
 
 // Mate関連で使うテーブルの初期化
 void init() { init_mate_1ply(); }
+
+#if defined(YANEURAOU_MATE_ENGINE) || defined(USE_ROOT_DFPN)
+// 網羅版は検出対象を限定しない。指し手生成が打歩詰めを除外し、
+// 自玉への王手も合法手生成またはlegal()で確認する。
+Move mate_1ply_complete(Position& pos) {
+    assert(pos.square<KING>(~pos.side_to_move()) != SQ_NB);
+#if defined(YANEURAOU_MATE_ENGINE)
+    assert(pos.remaining_state_capacity() > 0);
+#endif
+    const auto is_mate = [&](Move move) {
+        pos.do_move(move, true);
+        const bool result = MoveList<LEGAL_ALL>(pos).size() == 0;
+        pos.undo_move(move);
+        return result;
+    };
+    // 高速版が対応する局面では、候補を完全に検証してから先に採用する。
+    // 見つからない場合や検証に失敗した場合は、以下の全王手を調べる。
+    if (!pos.checkers() && pos.square<KING>(pos.side_to_move()) != SQ_NB) {
+        const Move quick = mate_1ply(pos);
+        if (quick.is_ok() && pos.pseudo_legal(quick, true) && pos.legal(quick)
+            && pos.gives_check(quick) && is_mate(quick))
+            return quick;
+    }
+    if (pos.checkers()) {
+        for (Move move : MoveList<LEGAL_ALL>(pos))
+            if (pos.gives_check(move) && is_mate(move))
+                return move;
+    } else {
+        for (Move move : MoveList<CHECKS_ALL>(pos))
+            if (pos.legal(move) && is_mate(move))
+                return move;
+    }
+    return Move::none();
+}
+#endif
 
 // ---------------------
 // weak_mate_3ply()
@@ -40,8 +83,6 @@ Move weak_mate_3ply(const Position& pos, int ply) {
     // const剥がし
     Position* This = ((Position*) &pos);
 
-    StateInfo si;
-    StateInfo si2;
 
     // 近接王手で味方の利きがあり、敵の利きのない場所を探す。
     for (auto em : MoveList<CHECKS>(pos))
@@ -77,9 +118,9 @@ Move weak_mate_3ply(const Position& pos, int ply) {
 
             ASSERT_LV3(pos.gives_check(m));
 
-            This->do_move(m, si, true);
+            This->do_move(m, true);
 
-            ASSERT_LV3(pos.in_check());
+            ASSERT_LV3(pos.checkers());
 
             // この局面ですべてのevasionを試す
             for (auto m2 : MoveList<EVASIONS>(pos))
@@ -91,9 +132,9 @@ Move weak_mate_3ply(const Position& pos, int ply) {
                 if (pos.gives_check(m2))
                     goto NEXT_CHECK;
 
-                This->do_move(m2, si2, false);
+                This->do_move(m2, false);
 
-                ASSERT_LV3(!pos.in_check());
+                ASSERT_LV3(!pos.checkers());
 
                 if (!weak_mate_3ply(pos, ply - 2))
                 {
@@ -321,23 +362,17 @@ MateHashEntry* MateHashTable::first_entry(const HASH_KEY board_key, Color side_t
 
 // 置換表のサイズを変更する。mbSize == 確保するメモリサイズ。MB単位。
 void MateHashTable::resize(size_t mbSize) {
-    size_t size = mbSize * 1024 * 1024 / 16;
+    size_t size = mbSize * 1024 * 1024 / sizeof(MateHashEntry);
 
     if (entryCount != size)
     {
-        table      = new MateHashEntry[size];
+        table.reset(new MateHashEntry[size]);
         entryCount = size;
 
         //clear();
         // →　呼び出し元でクリアすること。
     }
 }
-
-// 置換表のエントリーの全クリア
-void MateHashTable::clear(ThreadPool& threads) {
-    Tools::memclear(threads, "MateHash", table, entryCount * sizeof(MateHashEntry));
-}
-
 
 #endif  // #if defined(USE_MATE_SOLVER)|| defined(USE_MATE_DFPN)
 
@@ -437,6 +472,43 @@ void MateDfpnSolver::ChangeSolverType(DfpnSolverType t) {
     case DfpnSolverType::Node48bitOrderingWithHash :
         impl = BuildNode48bitOrderingWithHashSolver();
         break;
+    case DfpnSolverType::GpsHistoryExperimental :
+        impl = std::make_unique<Mate::GpsDfpn::HistoryGpsSolver>();
+        break;
+#if defined(YANEURAOU_MATE_ENGINE)
+    case DfpnSolverType::GpsExperimental :
+        impl = std::make_unique<Mate::GpsDfpn::ExperimentalEngineSolver>();
+        break;
+    case DfpnSolverType::GpsStagedExperimental :
+        impl = std::make_unique<Mate::GpsDfpn::ExperimentalEngineSolver>(Mate::GpsDfpn::ExperimentalEngineMode::Staged);
+        break;
+    case DfpnSolverType::GpsStaged3Experimental :
+        impl = std::make_unique<Mate::GpsDfpn::ExperimentalEngineSolver>(Mate::GpsDfpn::ExperimentalEngineMode::StagedThree);
+        break;
+    case DfpnSolverType::GpsDagExperimental :
+        impl = std::make_unique<Mate::GpsDfpn::ExperimentalEngineSolver>(Mate::GpsDfpn::ExperimentalEngineMode::Dag);
+        break;
+    case DfpnSolverType::GpsOracleExperimental :
+        impl = std::make_unique<Mate::GpsDfpn::ExperimentalEngineSolver>(Mate::GpsDfpn::ExperimentalEngineMode::Oracle);
+        break;
+    case DfpnSolverType::GpsDagOracleExperimental :
+        impl = std::make_unique<Mate::GpsDfpn::ExperimentalEngineSolver>(Mate::GpsDfpn::ExperimentalEngineMode::DagOracle);
+        break;
+    case DfpnSolverType::GpsDagOracleTreeExperimental :
+        impl = std::make_unique<Mate::GpsDfpn::ExperimentalEngineSolver>(Mate::GpsDfpn::ExperimentalEngineMode::DagOracleTree);
+        break;
+    case DfpnSolverType::GpsDagOracleCycleExperimental :
+        impl = std::make_unique<Mate::GpsDfpn::ExperimentalEngineSolver>(Mate::GpsDfpn::ExperimentalEngineMode::DagOracleCycle);
+        break;
+    case DfpnSolverType::GpsPreciseExperimental :
+        impl = std::make_unique<Mate::GpsDfpn::ExperimentalEngineSolver>(Mate::GpsDfpn::ExperimentalEngineMode::Precise);
+        break;
+#endif // defined(YANEURAOU_MATE_ENGINE)
+    }
+    if (impl)
+    {
+        impl->set_config(config_);
+        impl->dfpn_stop(stop.load(std::memory_order_acquire));
     }
 }
 

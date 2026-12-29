@@ -26,6 +26,21 @@ YaneuraOu_backup*.lnk
 # embedded_nnue.cpp
 embedded_nnue.cpp
 
+# Local build output
+/source/YaneuraOu-by-gcc
+
+# Python bytecode caches
+__pycache__/
+
+# Generated architecture headers (nnue_arch_gen.py); keep handwritten headers.
+/source/nnue/architectures/*.h
+!/source/nnue/architectures/halfkp_256x2-32-32.h
+!/source/nnue/architectures/halfkpe9_256x2-32-32.h
+!/source/nnue/architectures/halfkpvm_256x2-32-32.h
+!/source/nnue/architectures/kp_256x2-32-32.h
+!/source/nnue/architectures/sfnn_network.h
+!/source/nnue/architectures/sfnn2_network.h
+
 # experimental
 
 evaluate_experimental.*
@@ -54,6 +69,8 @@ x64/
 x86/
 build/
 !/tools/build/
+!/tools/tests/build/
+/tools/build/convert_sirius_nn.py
 bld/
 [Bb]in/
 [Oo]bj/
@@ -251,4 +268,8 @@ _Pvt_Extensions/
 ModelManifest.xml
 
 # [simple-tsumeshogi] make 時に nnue_arch_gen.py が生成する SFNN architecture header
-source/eval/nnue/architectures/SFNN_*progress*.h
+source/nnue/architectures/SFNN_*progress*.h
+
+# Make compile/link command records
+.*.cmd
+.*.cmd.tmp

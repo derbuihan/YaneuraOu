@@ -3,28 +3,59 @@
 
 #include <array>
 #include <cassert>
-#include <deque>
 #include <iosfwd>
-#include <memory>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
 
+#include "attacks.h"
 #include "bitboard.h"
-#include "extra/tools.h"
-#include "evaluate.h"
+#include "misc.h"
 #include "types.h"
-
-#if defined(EVAL_NNUE) || defined(EVAL_SFNN)
-#include "eval/nnue/nnue_accumulator.h"
+#if defined(GPS_OSL_HASH_STUDY) && (!defined(YANEURAOU_MATE_ENGINE) || !defined(GPS_DFPN_RESEARCH_OPTIONS) || STOCKFISH)
+#error GPS_OSL_HASH_STUDY requires the mate-engine research build
+#endif
+#if defined(GPS_OSL_HASH_STUDY)
+#include "mate/gps_dfpn/osl_hash_key_study.h"
+#endif
+#if defined(GPS_PACKED_EFFECT_VERIFY) && !defined(GPS_PACKED_EFFECT_STUDY)
+#error GPS_PACKED_EFFECT_VERIFY requires GPS_PACKED_EFFECT_STUDY
+#endif
+#if defined(GPS_LAZY_PROBE_STUDY) && !defined(GPS_PACKED_EFFECT_STUDY)
+#error GPS_LAZY_PROBE_STUDY requires GPS_PACKED_EFFECT_STUDY
+#endif
+#if defined(GPS_PACKED_EFFECT_STUDY) && (!defined(YANEURAOU_MATE_ENGINE) || STOCKFISH)
+#error GPS_PACKED_EFFECT_STUDY requires the YANEURAOU_MATE_ENGINE edition
+#endif
+#if defined(GPS_PACKED_EFFECT_STUDY)
+#include "mate/gps_dfpn/packed_effect_study.h"
 #endif
 
+#if !STOCKFISH
 #include "extra/key128.h"
+#if defined(LONG_EFFECT_LIBRARY)
 #include "extra/long_effect.h"
+#endif
+#endif
 
 namespace YaneuraOu {
 
 struct SharedHistories;
+
+#if !STOCKFISH
+class IEngine;
+namespace Test { class UnitTester; }
+
+// 着手差分は参照・ポインターだけで受け取るため、評価実装の定義は不要。
+namespace Eval {
+struct DirtyPiece;
+struct EmptyDirties;
+#if defined(EVAL_NNUE) || defined(EVAL_SFNN)
+namespace NNUE { struct Dirties; }
+#endif // defined(EVAL_NNUE) || defined(EVAL_SFNN)
+}
+#endif
 
 // --------------------
 //     局面の情報
@@ -33,18 +64,40 @@ struct SharedHistories;
 // StateInfo struct stores information needed to restore a Position object to
 // its previous state when we retract a move. Whenever a move is made on the
 // board (by calling Position::do_move), a StateInfo object must be passed.
-
-// StateInfo構造体は、指し手を戻す際にPositionオブジェクトを
-// 以前の状態に復元するために必要な情報を格納する。
-// 盤上で指し手が行われるたびに（Position::do_moveを呼び出す際に）、
-// StateInfoオブジェクトを渡さなければならない。
+// StateInfo構造体は、指し手を戻す際にPositionオブジェクトを以前の状態へ復元する情報を保持する。
+// 上の原文は、着手時に呼び出し側からStateInfoを渡していた旧APIの説明。
+// 現在はStockfish・やねうら王ともにPosition内部で保持し、do_move()で次の状態を保存する。
 
 // 💡 StateInfoは、undo_move()で局面を戻すときに情報を元の状態に戻すのが
 //     面倒なものを詰め込んでおくための構造体。
 //     do_move()のときは、ブロックコピーで済むのでそこそこ高速。
 
 struct StateInfo {
+#if STOCKFISH
+    // Copied when making a move
+    // 着手時に前の状態からコピーする。
+    Key    materialKey;
+    Key    pawnKey;
+    Key    minorPieceKey;
+    Key    nonPawnKey[COLOR_NB];
+    Value  nonPawnMaterial[COLOR_NB];
+    int    castlingRights;
+    int    rule50;
+    u16    repWindow;
+    Square epSquare;
 
+    // Not copied when making a move (will be recomputed anyhow)
+    // 着手時にはコピーせず、再計算する。
+    Key                key;
+    Bitboard           checkersBB;
+    Bitboard           blockersForKing[COLOR_NB];
+    Bitboard           pinners[COLOR_NB];
+    Bitboard           checkSquares[PIECE_TYPE_NB];
+    Bitboard           threats[PIECE_TYPE_NB];
+    Piece              capturedPiece;
+    int                repetition;
+    std::array<u8, 32> piecePlacement;
+#else
 	// Copied when making a move
     // 指し手で局面を進めるときにコピーされる。
 
@@ -60,7 +113,7 @@ struct StateInfo {
 	// 歩のhash key(盤上のみ)
     HASH_KEY pawnKey;
 
-	// 小駒(香、桂、銀、金 とその成り駒)によるhash key
+	// 盤上の香・桂・銀・金と、と金・成香・成桂・成銀によるhash key。
 	// 📝 チェスだとKnight, Bishop。
     HASH_KEY minorPieceKey;
 
@@ -68,54 +121,38 @@ struct StateInfo {
     HASH_KEY nonPawnKey[COLOR_NB];
 #endif
 
-#if STOCKFISH
-	// 歩以外の駒割。
-	// 🤔 やねうら王では使っていない。使ったほうがいいか？
-    Value nonPawnMaterial[COLOR_NB];
 
-    int castlingRights;
-    int rule50;
-#endif
+    // 最後のnull move以降で、保持している履歴を実際に遡れる手数。
+    // 捕獲・歩の移動でも以前の局面へ戻り得るため、Stockfishと異なり0へ戻さない。
+    // Stockfishと異なり型はintのまま。設定上限は検査時に適用する。
+    int repWindow;
 
-	// 遡り可能な手数(previousポインタを用いて局面を遡るときに用いる)
-	int pliesFromNull;
-
-#if STOCKFISH
-    Square epSquare;
-#else
     // 🌈 この手番側の連続王手は何手前からやっているのか(連続王手の千日手の検出のときに必要)
     int continuousCheck[COLOR_NB];
-#endif
-
-#if defined(EVAL_SFNN) && defined(NNUE_SFNN_PROGRESS_BUCKETS) && NNUE_SFNN_PROGRESS_BUCKETS != 1
-	// NNUE progress bucket用の進行度計算キャッシュ。
-	HASH_KEY nnue_progress_key;
-	int64_t nnue_progress_sum;
-	Square nnue_progress_sq_bk;
-	Square nnue_progress_sq_wk;
-	bool nnue_progress_valid;
-#endif
-
 
 	// 📌 ここまではdo_move()のなかでmemcpy()でコピーされる 📌
 
 	// Not copied when making a move (will be recomputed anyhow)
 	// 指し手で局面を進めるときにコピーされない(なんにせよ再計算される)
 
-#if STOCKFISH
-	HASH_KEY        key;
-#else
 	// 盤面(盤上の駒)と手駒に関するhash key
-	// 直接アクセスせずに、hand_key()、board_key(),key()を用いること。
+	// Positionの外部からはboard_key()、key()で取得する。
 
 	// 💡 board_keyはZobrist::psqをxorしていく。hand_keyはZobrist::handを加算していく。key = board_key ^ hand_key。
 
 	HASH_KEY board_key;
     HASH_KEY hand_key;
+#if defined(GPS_PACKED_EFFECT_STUDY)
+    std::uint8_t gps_moving_id, gps_captured_id;
+    std::uint64_t gps_previous_effected_changed[COLOR_NB];
+    std::uint64_t gps_previous_effected_mask[COLOR_NB];
+    std::uint64_t gps_previous_pin_or_open[COLOR_NB];
+    std::uint64_t gps_previous_king8_info[COLOR_NB];
+    std::uint8_t gps_previous_king_mobility[COLOR_NB][8];
+#endif
 
-	// この局面のハッシュキー
-	// ※　次の局面にdo_move()で進むときに最終的な値が設定される
-	// board_keyは盤面のhash。hand_keyは手駒のhash。それぞれxorしたのがkey 盤面のhash。
+	// この局面全体のキーはboard_keyとhand_keyのXORで求める。
+	// set()で初期化し、do_move()で次局面のキーへ更新する。
 	// board_keyのほうは、手番も込み。
     /*
 		📓 board_keyがなぜ必要なのか？
@@ -127,28 +164,20 @@ struct StateInfo {
 
 	HASH_KEY key() const { return board_key ^ hand_key; }
 
-#endif
 
 	// 現局面で手番側に対して王手をしている駒のbitboard
 	Bitboard checkersBB;
 
-    // 一つ前の局面に遡るためのポインタ。開始局面ではnullptr。
-    // 通常手・null moveのどちらでも、直前のStateInfoへつなぐ。
-	StateInfo* previous;
 
-	// 動かすと手番側の王に対して空き王手になるかも知れない駒の候補
-	// チェスの場合、駒がほとんどが大駒なのでこれらを動かすと必ず開き王手となる。
-	// 将棋の場合、そうとも限らないので移動方向について考えなければならない。
-	// color = 手番側 なら pinされている駒(動かすと開き王手になる)
-	// color = 相手側 なら 両王手の候補となる駒。
-
-	// 自玉に対して(敵駒によって)pinされている駒
-	// blockersForKing[c]は、c側の玉に対するpin駒。すなわちc側,~c側、どちらの駒をも含む。
+	// blockersForKing[c]は、c側の玉と敵の長い利きの間を遮る唯一の駒。
+	// c側・~c側のどちらの駒も含む。c側の駒なら自玉に対するピン、
+	// ~c側の駒ならc側の玉への開き王手の候補となる。
+	// チェス・将棋とも、移動後も利きを遮る場合があるので移動方向も考慮する。
 	Bitboard blockersForKing[COLOR_NB];
 
-	// 自玉に対してpinしている(可能性のある)敵の大駒。
-	// 自玉に対して上下左右方向にある敵の飛車、斜め十字方向にある敵の角、玉の前方向にある敵の香、…
-	// ※ pinners[BLACK]は、BLACKの王に対して(pin駒が移動した時に)王手になる駒だから、WHITE側の駒。
+	// pinners[c]は、~c側の駒を~c側の玉に対してピンしているc側の長い利きの駒。
+	// 飛車・龍、角・馬、向きの合う香が対象。添字はピンする駒自身の色を表す。
+	// 例: pinners[BLACK]には、WHITEの玉に対してWHITEの駒をピンするBLACKの駒が入る。
 	Bitboard pinners[COLOR_NB];
 
 	// 自駒の駒種Xによって敵玉が王手となる升のbitboard
@@ -158,30 +187,25 @@ struct StateInfo {
     // ※　次の局面にdo_move()で進むときにこの値が設定される
     Piece capturedPiece;
 
-#if !defined(ENABLE_QUICK_DRAW)
     //  循環局面であることを示す。
     //   0    = 循環なし
     //   ply  = ply前の局面と同じ局面であることを表す。(ply > 0) 3回目までの繰り返し。
-    //  -ply  = ply前の局面と同じ局面であることを示す。4回目の繰り返しに到達していることを示す。
+    //  -ply  = ply前の局面と同じ局面であることを示す。通常判定で同一局面が4回以上出現。簡易判定は常に正の距離を使う。
     int repetition;
 
-#if !STOCKFISH
+#if !ENABLE_QUICK_DRAW
     //  繰り返された回数 - 1。
     //  📝 repetition != 0の時に意味をなす。
 	//      将棋では同じ局面は連続4回目で千日手が成立するのでこのためのカウンター。
     int repetition_times;
+#endif
 
     //  その時の繰り返しの種類
     RepetitionState repetition_type;
-#endif
-
-#endif
 
 
-#if !STOCKFISH
 	// この局面における手番側の持ち駒。優等局面の判定のために必要。
 	Hand hand;
-#endif
 
 	// --- evaluate
 
@@ -190,32 +214,9 @@ struct StateInfo {
         Value materialValue;
 #endif
 
-#if defined(USE_CLASSIC_EVAL)
-
-#if defined(EVAL_KPPT) || defined(EVAL_KPP_KKPT)
-
-	// 評価値。(次の局面で評価値を差分計算するときに用いる)
-	// まだ計算されていなければsum.p[2][0]の値はint_max
-	Eval::EvalSum sum;
-
-#endif
-
-#if defined(EVAL_NNUE)
-	Eval::NNUE::Accumulator accumulator;
-#endif
-
-#if defined (USE_EVAL_LIST)
-	// 評価値の差分計算の管理用
-	Eval::DirtyPiece dirtyPiece;
-#endif
-
-#if defined(KEEP_LAST_MOVE)
-	// 直前の指し手。デバッグ時などにおいてその局面までの手順を表示出来ると便利なことがあるのでそのための機能
-	Move lastMove;
-
-	// lastMoveで移動させた駒(先後の区別なし)
-	PieceType lastMovedPieceType;
-#endif
+    // 末尾に置き、null moveではコピーせず未計算状態に戻す。
+    // 非手番側の駒種別の利き。ALL_PIECESが0なら遅延計算する。
+    Bitboard threats[PIECE_TYPE_NB];
 
 #endif
 };
@@ -224,19 +225,10 @@ struct StateInfo {
 //     局面の定数
 // --------------------
 
-/// A list to keep track of the position states along the setup moves (from the
-/// start position to the position just before the search starts). Needed by
-/// 'draw by repetition' detection. Use a std::deque because pointers to
-/// elements are not invalidated upon list resizing.
-
-// setup moves("position"コマンドで設定される、現局面までの指し手)に沿った局面の状態を追跡するためのStateInfoのlist。
-// 千日手の判定のためにこれが必要。std::dequeを使っているのは、StateInfoがポインターを内包しているので、resizeに対して
-// 無効化されないように。
-using StateList    = std::deque<StateInfo>;
-using StateListPtr = std::unique_ptr<StateList>;
-
-// このエラーは、局面設定時にエンジンが扱えない局面・指し手を検出した時に返す。
-// 特に不正な指し手を通常手として進めて盤面を壊すようなケースを避けるために用いる。
+// This error should be used whenever a position is suspected to be unsupported
+// by the engine. In particular positions that may cause hard errors like segmentation fault.
+// エンジンが扱えない疑いのある局面、特にセグメンテーション違反などの
+// 致命的なエラーを引き起こすおそれがある局面に対して用いる。
 struct PositionSetError : std::runtime_error {
 	using std::runtime_error::runtime_error;
 };
@@ -245,69 +237,10 @@ struct PositionSetError : std::runtime_error {
 //       盤面
 // --------------------
 
-// packされたsfen
-struct PackedSfen {
-	u8 data[32];
+#if !STOCKFISH
+struct PackedSfen;
 
-	// 盤面を180度回転し、先後と手番を入れ替える。
-	// SFEN文字列やPosition::set()を経由せず、packed sfen上で変換する。
-	void flip();
-	PackedSfen flipped() const;
-
-	// 手番を返す。
-	Color color() const {
-		// これは、data[0]のbit0に格納されていることは保証されている。
-		return Color(data[0] & 1);
-	}
-
-	// std::unordered_mapで使用できるように==と!=を定義しておく。
-
-	bool operator==(const PackedSfen& rhs) const {
-		static_assert(sizeof(PackedSfen) % sizeof(u64) == 0);
-
-		for (size_t i = 0; i < sizeof(PackedSfen); i += sizeof(size_t))
-		{
-			// 8バイト単位で比較していく。一度でも内容が異なれば不一致。
-			if (*(u64*)&data[i] != *(u64*)&rhs.data[i])
-				return false;
-		}
-		return true;
-	}
-
-	bool operator!=(const PackedSfen& rhs) const {
-		return !(this->operator==(rhs));
-	}
-};
-
-// PSV形式(.psv)の1レコード。
-// PackedSfenに、手番側視点のscoreなどを付与した40 bytes固定長形式。
-struct PsvRecord {
-	PackedSfen sfen;
-	s16        score;
-	u16        move;
-	u16        gamePly;
-	s8         game_result;
-	u8         padding;
-};
-
-static_assert(sizeof(PsvRecord) == 40, "PsvRecord must be 40 bytes");
-
-// std::unordered_mapで使用できるようにhash関数を定義しておく。
-// std::unordered_map<PackedSfen,int,PackedSfenHash> packed_sfen_to_int;のようにtemplateの第3引数に指定する。
-struct PackedSfenHash {
-	size_t operator()(const PackedSfen& ps) const
-	{
-		static_assert(sizeof(PackedSfen) % sizeof(size_t) == 0);
-
-		size_t s = 0;
-		for (size_t i = 0; i < sizeof(PackedSfen) ; i+= sizeof(size_t))
-		{
-			// size_tのsize分ずつをxorしていき、それをhash keyとする。
-			s ^= *(size_t*)&ps.data[i];
-		}
-		return s;
-	}
-};
+#endif
 
 // Position class stores information regarding the board representation as
 // pieces, side to move, hash keys, castling info, etc. Important methods are
@@ -318,9 +251,11 @@ struct PackedSfenHash {
 // 将棋では手駒や入玉ルールも保持する。
 class Position {
    public:
+#if !STOCKFISH
     // Positionで用いるZobristテーブルの初期化
     // 起動時に呼び出す。
     static void init();
+#endif
 
 	/*
 		⚠ Positionのコンストラクタで平手に初期化すると、compute_eval() が呼び出され、このときに
@@ -337,50 +272,46 @@ class Position {
 	//   SFEN文字列の入出力
     // -----------------------
 
-    // sfen文字列で盤面を設定する
-    /* 📓 StateInfoとは？
-
-		局面を遡るために、rootまでの局面の情報が必要であるから、それを引数のsiで渡してやる。
-	*/
+    // StateInfoはPosition内部に保持する。スレッド間のコピーはcopy_state_infos()を使う。
 #if STOCKFISH
-	std::optional<PositionSetError> set(const std::string& fenStr, bool isChess960, StateInfo* si);
-    std::optional<PositionSetError> set(const std::string& code, Color c, StateInfo* si);
+    std::optional<PositionSetError> set(const std::string& fenStr, bool isChess960);
+    std::optional<PositionSetError> set(const std::string& code, Color c);
 #else
-    std::optional<PositionSetError> set(const std::string& sfenStr, StateInfo* si);
+    // sfen文字列で盤面を設定する。
+    std::optional<PositionSetError> set(const std::string& sfenStr);
 
 	// 平手の初期盤面を設定する。
-    // siについては、上記のset()にある説明を読むこと。
-    std::optional<PositionSetError> set_hirate(StateInfo* si) { return set(StartSFEN, si); }
+    std::optional<PositionSetError> set_hirate();
 #endif
 
+#if STOCKFISH
+    std::string fen() const;
+#else
 	// 局面のsfen文字列を取得する
 	// 📝 USIプロトコルにおいては不要な機能ではあるが、デバッグのために局面を標準出力に出力して
 	// 　 その局面から開始させたりしたいときに、sfenで現在の局面を出力出来ないと困るので用意してある。
 	//    引数としてintを取るほうのsfen()は、出力するsfen文字列の末尾の手数を指定できるバージョン。
 	// 💡 裏技 : gamePlyが負なら、sfen文字列末尾の手数を出力しない。
 
-#if STOCKFISH
-    std::string fen() const;
-#else
-	const std::string sfen() const { return sfen(game_ply()); }
-	const std::string sfen(int gamePly) const;
+	std::string sfen() const;
+	std::string sfen(int gamePly) const;
 
 	// sfen()のflip(先後反転 = 盤面を180度回転)させた時のsfenを返す。
-	const std::string flipped_sfen() const { return flipped_sfen(game_ply()); }
-	const std::string flipped_sfen(int gamePly) const;
+	std::string flipped_sfen() const;
+	std::string flipped_sfen(int gamePly) const;
 
 	// sfen文字列をflip(先後反転)したsfen文字列に変換する。
-	static const std::string sfen_to_flipped_sfen(std::string sfen);
+	static std::string sfen_to_flipped_sfen(std::string sfen);
 
 #endif
 
 
+#if !STOCKFISH
+    // 現在の手番側の持ち駒を返す。
+    Hand hand_of() const;
+
 	// c側の手駒を返す。
 	Hand hand_of(Color c) const { ASSERT_LV3(is_ok(c));  return hand[c]; }
-
-	// ↑のtemplate版
-	template <Color C>
-	Hand hand_of() const { ASSERT_LV3(is_ok(C));  return hand[C]; }
 
 
 	// 現局面に対して
@@ -403,36 +334,15 @@ class Position {
 #endif
 	}
 
-	// moved_pieceの拡張版。
-	// 成りの指し手のときは成りの指し手を返す。(移動後の駒)
-	// Moveの上位16bitにそれが格納されているので、単にそれを返しているだけ。
-	Piece moved_piece_after(Move m) const
-	{
-		// ASSERT_LV3(is_ok(m));
-		// ⇨ MovePicker から Move::none()に対してこの関数が呼び出されることがあるのでこのASSERTは書けない。
-
-		return m.moved_after_piece();
-	}
-
-
 	// 定跡DBや置換表から取り出したMove16(16bit型の指し手)を32bit化する。
 	// is_ok(m) == false ならば、mをそのまま返す。
 	// 例 : MOVE_WINやMOVE_NULLに対してはそれがそのまま返ってくる。つまり、この時、上位16bitは0(NO_PIECE)である。
 	//
 	// ※　このPositionクラスが保持している現在の手番(side_to_move)が移動させる駒に反映される。
-	// ※　mの移動元の駒が現在の手番の駒でなければ、MOVE_NONEが返ることは保証される。
-	// ※  mの移動元に駒がない場合も、MOVE_NONEが返ることは保証される。
+	// ※　駒打ち以外で、移動元に現在の手番の駒がなければMOVE_NONEを返す。
 	Move to_move(Move16 m) const;
 
-	// 1. ENABLE_QUICK_DRAWがdefineされている時
-	//		この関数は無視される。
-	//
-	// 2. ENABLE_QUICK_DRAWがdefineされていない時
-	// 　　is_repetition() , has_repeted()で最大で何手前からの千日手をチェックするか。デフォルト16手。
-	// 
-	// ※　これを MAX_PLY に設定すると初手からのチェックになるが、将棋はチェスと異なり
-	// 　　終局までの平均手数がわりと長いので、そこまでするとスピードダウンしてR40ほど弱くなる。
-	void set_max_repetition_ply(int ply){ max_repetition_ply = ply;}
+#endif
 
 	// -----------------------
     // Position representation
@@ -503,7 +413,7 @@ class Position {
     Square square(Color c) const;
 
 	// -----------------------
-    //      Castling
+    // Castling
     //     キャスリング
     // -----------------------
 
@@ -515,37 +425,23 @@ class Position {
 #endif
 
 	// -----------------------
-    //      Checking
+    // Checking
 	//        王手
     // -----------------------
 
 	// 現局面で王手している駒
 	Bitboard checkers() const;
 
-	// c側の玉に対してpinしている駒(その駒をc側の玉との直線上から動かしたときにc側の玉に王手となる)
+	// c側の玉への遠方駒の利きを遮る駒。自駒・敵駒の両方を含む。
 	Bitboard blockers_for_king(Color c) const;
-
-	// ↑のtemplate版
-	template <Color C>
-	Bitboard blockers_for_king() const { return st->blockersForKing[C]; }
 
 	// 現局面で駒Ptを動かしたときに王手となる升を表現するBitboard
 	Bitboard check_squares(PieceType pt) const;
 
-	// c側の玉に対してpinしている駒
-	// ※ pinされているではなく、pinしているということに注意。
-	// 　すなわち、pinされている駒が移動した時に、この大駒によって王が素抜きにあう。
+	// c側の遠方駒のうち、相手の駒を相手玉に対してピンしている駒。
+	// blockers_for_king(c)とは異なり、c側の玉を遮る駒の集合ではない。
+	// ピンされた相手駒が直線を外れると、この遠方駒が相手玉へ利く。
 	Bitboard pinners(Color c) const;
-
-#if !STOCKFISH
-	// c側の玉に対して、指し手mが空き王手となるのか。
-	bool is_discovery_check_on_king(Color c, Move m) const { return st->blockersForKing[c] & m.from_sq(); }
-
-	// 現局面で王手がかかっているか。
-	// 📝 StockfishのBitboardはuint64_tだが、将棋では128bit構造体なので
-	//     boolへの変換を暗黙でやりたくない。
-    bool in_check() const { return checkers(); }
-#endif
 
     // -----------------------
     // Attacks to/from a given square
@@ -556,15 +452,82 @@ class Position {
 	// occが指定されていなければ現在の盤面において。occが指定されていればそれをoccupied bitboardとして。
 	// sq == SQ_NBでの呼び出しは合法。Bitboard(ZERO)が返る。
 
-	Bitboard attackers_to(Square sq) const;
-    Bitboard attackers_to(Square sq, const Bitboard& occ) const;
-
+	Bitboard attackers_to(Square s) const;
 #if STOCKFISH
-    // これはcastlingの判定のためのもの。将棋では使わない。
-    bool attackers_to_exist(Square s, Bitboard occupied, Color c) const;
-
+    Bitboard attackers_to(Square s, Bitboard occupied) const;
 #else
+    Bitboard attackers_to(Square s, const Bitboard& occupied) const;
+#endif
 
+    void     update_slider_blockers(Color c) const;
+    Bitboard xattacks_by(PieceType pt, Color c, Bitboard occupied) const;
+    Bitboard threats_by(PieceType pt) const;
+#if !STOCKFISH
+
+#if defined(GPS_PACKED_EFFECT_STUDY)
+    bool gps_effect_valid() const {
+#if defined(GPS_LAZY_PROBE_STUDY)
+        return gps_effect_board.valid && !gps_probe_suspended;
+#else
+        return gps_effect_board.valid;
+#endif
+    }
+    std::uint64_t gps_king8_info(Color c) const {
+        ASSERT_LV3(gps_effect_valid());
+        return gps_effect_board.king8_info[c];
+    }
+#if defined(GPS_PACKED_EFFECT_VERIFY)
+    const GpsPackedEffect& gps_effect_debug() const {
+        ASSERT_LV3(gps_effect_valid());
+        return gps_effect_board;
+    }
+#endif
+#if defined(GPS_LAZY_PROBE_STUDY)
+    // The caller must undo the temporary move before resuming the effect state.
+    bool gps_begin_probe() {
+        if (!gps_effect_valid()) return false;
+        gps_probe_suspended = true;
+        return true;
+    }
+    void gps_end_probe() {
+        gps_probe_suspended = false;
+#if defined(GPS_PACKED_EFFECT_VERIFY)
+        gps_effect_board.verify(*this);
+#endif
+    }
+#endif
+    bool gps_additional_attack(Square sq, Color c) const {
+        ASSERT_LV3(gps_effect_valid());
+        return gps_effect_board.additional_attack(sq, c);
+    }
+    int gps_effect_count(Color c, Square sq) const {
+        return gps_effect_valid() ? int(gps_effect_board.count(c, sq)) : attackers_to(c, sq).popcount();
+    }
+    // GPSの駒番号付き利き。呼び出し側は利き表が有効なことを確認する。
+    u64 gps_effect_pieces(Color c, Square sq) const {
+        ASSERT_LV3(gps_effect_valid());
+        return gps_effect_board.effect_at(sq) & gps_effect_board.pieces_onboard[c];
+    }
+    u64 gps_piece_number_mask(Square sq) const {
+        ASSERT_LV3(gps_effect_valid());
+        const unsigned id = gps_effect_board.shadow_number(sq);
+        return id < 40 ? u64(1) << id : 0;
+    }
+    int gps_piece_number(Square sq) const {
+        ASSERT_LV3(gps_effect_valid() && sq < SQ_NB);
+        const unsigned id = gps_effect_board.shadow_number(sq);
+        return id < 40 ? int(id) : -1;
+    }
+    u64 gps_hand_piece_numbers(Color c, PieceType pt) const {
+        ASSERT_LV3(gps_effect_valid() && (c == BLACK || c == WHITE)
+                   && pt >= PAWN && pt < PIECE_HAND_NB);
+        return gps_effect_board.hand_numbers(c, pt);
+    }
+    Square gps_piece_number_square(unsigned id) const {
+        ASSERT_LV3(gps_effect_valid() && id < 40);
+        return gps_effect_board.piece_square(id);
+    }
+#endif
 	Bitboard attackers_to(Color c, Square sq) const {
         return c == BLACK ? attackers_to<BLACK>(sq, pieces()) : attackers_to<WHITE>(sq, pieces());
     }
@@ -578,7 +541,7 @@ class Position {
     }
 
     template<Color C>
-    Bitboard attackers_to(Square sq, const Bitboard& occ) const;
+    Bitboard attackers_to(Square s, const Bitboard& occupied) const;
 
     // 打ち歩詰め判定に使う。王に打ち歩された歩の升をpawn_sqとして、c側(王側)のpawn_sqへ利いている駒を列挙する。香が利いていないことは自明。
     Bitboard attackers_to_pawn(Color c, Square pawn_sq) const;
@@ -601,24 +564,6 @@ class Position {
 
 #endif
 
-	// update_slider_blockers() calculates st->blockersForKing[c] and st->pinners[~c],
-    // which store respectively the pieces preventing king of color c from being in check
-    // and the slider pieces of color ~c pinning pieces of color c to the king.
-
-    // update_slider_blockers()はst->blockersForKing[c]およびst->pinners[~c]を計算します。
-    // これらはそれぞれ、色cの王が王手状態になるのを防ぐ駒と、色cの駒を王にピン留めする手番~cの
-    // スライダー駒を格納しています。
-    // ※　「ピン留め」とは、移動させた時に開き王手となること。
-
-	// 注意)
-    // 	 王 歩 ^飛 ^飛
-    //  のようなケースにおいては、この両方の飛車がpinnersとして列挙される。(SEEの処理でこういう列挙がなされて欲しいので)
-
-    void update_slider_blockers(Color c) const;
-
-	// c側の駒Ptの利きのある升を表現するBitboardを返す。(MovePickerで用いている。)
-	template<Color C , PieceType Pt> Bitboard attacks_by() const;
-
     // Properties of moves
     // 指し手の性質。
 	// --- legality(指し手の合法性)のチェック
@@ -635,7 +580,7 @@ class Position {
 	// ※　それ以上のテストは行わないので、置換表から取ってきた指し手などについては、
 	// pseudo_legal()を用いて、そのあとこの関数で判定すること。
 	// 歩の不成に関しては、この関数は常にtrueを返す。(合法扱い)
-	bool legal(Move m) const;
+    bool legal(Move m) const;
 
 #if !STOCKFISH
 	// mがpseudo_legalな指し手であるかを判定する。
@@ -651,8 +596,8 @@ class Position {
 			※　置換表の検査だが、pseudo_legal()で擬似合法手かどうかを判定したあとlegal()で自殺手でないことを
 			確認しなくてはならない。このためpseudo_legal()とlegal()とで重複する自殺手チェックはしていない。
 
-			is_ok(m)==falseの時、すなわち、m == MOVE_WINやMOVE_NONEのような時に
-			Position::to_move(m) == mは保証されており、この時、本関数pseudo_legal(m)がfalseを返すことは保証する。
+			MOVE_WINやMOVE_NONEなどの特殊なMove16は、to_move()が駒情報を補わずMoveに変換する。
+			その結果をpseudo_legal()に渡した場合はfalseを返す。
 			generate_all_legal_moves : これがtrueならば、歩の不成も合法手扱い。
 
 		⚠ 常に歩の不成の指し手も合法手として扱いたいならば、
@@ -671,7 +616,7 @@ class Position {
 	// 二歩でなく、かつ打ち歩詰めでないならtrueを返す。
 	bool legal_pawn_drop(const Color us, const Square to) const;
 
-	// leagl()では、成れるかどうかのチェックをしていない。
+	// legal()では、成れるかどうかのチェックをしていない。
 	// (先手の指し手を後手の指し手と混同しない限り、指し手生成された段階で
 	// 成れるという条件は満たしているはずだから)
 	// しかし、先手の指し手を後手の指し手と取り違えた場合、この前提が崩れるので
@@ -683,7 +628,6 @@ class Position {
 	// 捕獲する指し手であるか。
     bool capture(Move m) const;
 
-	// capture_or_pawn_promotion()みたいなもの。
 	/*
 	    📓 Stockfishでは、この関数は、「捕獲する指し手かQUEENにpromoteする
 			指し手かのどちらかであるか」を判定する。
@@ -698,11 +642,8 @@ class Position {
 	// (つまり、mのfromにある駒は自駒であることは確定しているものとする。)
 	bool gives_check(Move m) const;
 
-	// 指し手mで移動させた駒(成りの指し手である場合は、成った後の駒)
-    // 💡 Stockfishの探索部で用いているので、それと互換性を保つために用意。
-    // 📝 Stockfishでは移動させた駒(moved_piece_before())を期待しているが、
-	//     moved_piece_after()にしたほうが強いっぽいので、やねうら王では
-	//     moved_piece()は、moved_piece_after()のaliasとする。
+    // 指し手mで移動する駒。Stockfishは移動前、将棋版は成り後の駒を返す。
+    // 将棋版はこの値を継続履歴などの添字に用いるため、従来どおり成り後の駒を使う。
     Piece moved_piece(Move m) const;
 
 	// 直前の指し手によって捕獲した駒。先後の区別あり。
@@ -715,65 +656,67 @@ class Position {
 
 	// 指し手で盤面を1手進める
 	// m = 指し手。mとして非合法手を渡してはならない。
-	// info = StateInfo。局面を進めるときに捕獲した駒などを保存しておくためのバッファ。
-	// このバッファはこのdo_move()の呼び出し元の責任において確保されている必要がある。
+	// StateInfoはPosition内部に保存する。通常版はリングバッファ、詰将棋版は固定長の履歴領域を使う。
 	// givesCheck = mの指し手によって王手になるかどうか。
 	// 王手情報は局面設定や直前のdo_move()/do_null_move()で更新されている。
-    /*
-		📓 Stockfish 17.1からTTのprefetchのために引数でTranspositionTable*を
-			渡すようになったが、やねうら王では、このclassをPosition classと癒着したくない。
-			そこで、第四引数をtemplate T*にするが、ここに何も指定しないということもできてほしい。
-	*/
 #if STOCKFISH
-    void do_move(Move                   m,
-                 StateInfo&             newSt,
-                 bool                   givesCheck,
-                 Dirties&               dirties,
-                 const SharedHistories* worker = nullptr);
+    void do_move(Move m);
+    void
+    do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHistories* worker = nullptr);
 #else
+    // ttは次局面のTTエントリーのprefetch専用。TTの読み書きは行わない。
+    // PositionをTranspositionTableの具体型に依存させず、省略もできるようにtemplate T*で渡す。
     // historyは省略可能。探索で次局面の履歴を先読みするときだけ渡す。
 	template <typename T = void>
-    void do_move(Move m, StateInfo& newSt, bool givesCheck, const T* tt = nullptr,
+    void do_move(Move m, bool givesCheck, const T* tt = nullptr,
                  const SharedHistories* history = nullptr);
-#if defined(EVAL_SFNN)
+#if defined(EVAL_NNUE) || defined(EVAL_SFNN)
     template <typename T = void>
-    void do_move(Move m, StateInfo& newSt, bool givesCheck, Eval::NNUE::Dirties& dirties,
+    void do_move(Move m, bool givesCheck, Eval::NNUE::Dirties& dirties,
                  const T* tt = nullptr, const SharedHistories* history = nullptr);
+#endif // defined(EVAL_NNUE) || defined(EVAL_SFNN)
+#if defined(EVAL_KPPT) || defined(EVAL_KPP_KKPT)
+    template <typename T = void>
+    void do_move(Move m, bool givesCheck, Eval::DirtyPiece& dirty,
+                 const T* tt = nullptr, const SharedHistories* history = nullptr);
+#endif
+#if !defined(EVAL_SFNN) && !defined(EVAL_NNUE) && !defined(EVAL_KPPT) && !defined(EVAL_KPP_KKPT)
+    // 空の差分は無視し、既存の差分記録なしの経路へ渡す。
+    template <typename T = void>
+    void do_move(Move m, bool givesCheck, Eval::EmptyDirties&,
+                 const T* tt = nullptr, const SharedHistories* history = nullptr) {
+        do_move(m, givesCheck, tt, history);
+    }
 #endif
 #endif
 
+#if !STOCKFISH
 	// 💡 上記のdo_move()にはgivesCheckも渡さないといけないが、
 	//     mで王手になるかどうかがわからないときはこちらの関数を用いる。
-    template<typename T = void>
-    void do_move(Move m, StateInfo& newSt, const T* tt = nullptr) {
-        do_move(m, newSt, gives_check(m), tt);
-    }
+    void do_move(Move m) { do_move(m, gives_check(m)); }
+#endif
 
 	// do_move()で進めた局面を1手戻す。
 	void undo_move(Move m);
 
 	// null move用のdo_move()
+	void do_null_move();
+
+#if !STOCKFISH
 	// 📝 Tのところには、TranspositionTable ttを渡すことができる。
-
-	void do_null_move(StateInfo& st);
-
 	template<typename T>
-    void do_null_move(StateInfo& st, const T& tt);
+    void do_null_move(const T& tt);
+#endif
 
 	// null move用のundo_move()
 	void undo_null_move();
 
-	// --- Evaluation
-
-#if defined(USE_EVAL_LIST)
-	// 評価関数で使うための、どの駒番号の駒がどこにあるかなどの情報。
-	const Eval::EvalList* eval_list() const { return &evalList; }
-#endif
-
+    // Static Exchange Evaluation
+    // 静的交換評価。
 	// 指し手mのsee(Static Exchange Evaluation : 静的取り合い評価)において
 	// v(しきい値)以上になるかどうかを返す。
 	// see_geのgeはgreater or equal(「以上」の意味)の略。
-	bool see_ge(Move m, int threshold = 0) const;
+    SYSV_ABI bool see_ge(Move m, int threshold = 0) const;
 
 
     // -----------------------
@@ -783,18 +726,35 @@ class Position {
 
 	// 📝 StateInfoの同名のメンバーへの簡易アクセス。
 	// 💡 USE_PARTIAL_KEYがdefineされていない時は、key()以外は使えない。
+    // Stockfishの同名アクセサーは64bitのKeyを返すが、将棋版はHASH_KEY_BITSに応じた
+    // HASH_KEYを返す。TT等で使うKey自体は将棋版も64bit固定なので混同しないこと。
 
+#if STOCKFISH
+    Key key() const;
+    Key prefetch_key(Move m) const;
+    Key material_key() const;
+    Key pawn_key() const;
+    Key minor_piece_key() const;
+    Key non_pawn_key(Color c) const;
+#else
     HASH_KEY key() const;
     HASH_KEY material_key() const;
     HASH_KEY pawn_key() const;
     HASH_KEY minor_piece_key() const;
     HASH_KEY non_pawn_key(Color c) const;
+#endif
 
 #if !STOCKFISH
+    // 盤上の駒と手番からなるキー。持ち駒は含まない。
+    HASH_KEY board_key() const;
+#if defined(GPS_OSL_HASH_STUDY)
+    // 本家キーを並行して検証する。既存の探索・置換表には使わない。
+    const Mate::GpsDfpn::OslHashKeyStudy& gps_osl_hash_key() const { return gps_osl_hash_key_; }
+#endif
+
 	// ある指し手を指した後のhash keyを返す。
-	// 将棋だとこの計算にそこそこ時間がかかるので、通常の探索部でprefetch用に
-	// これを計算するのはあまり得策ではないが、詰将棋ルーチンでは置換表を投機的に
-	// prefetchできるとずいぶん速くなるのでこの関数を用意しておく。
+	// do_move()とキー計算が重複するが、詰将棋や、着手前に親のFTを更新する
+	// ThreatFullSDのAVX512 VNNI探索では、早めのTT先読みに利用する。
 	HASH_KEY key_after(Move m) const;
 #endif
 
@@ -821,23 +781,25 @@ class Position {
 #else
 
     // 普通の千日手、連続王手の千日手等を判定する。
-    // そこまでの局面と同一局面であるかを、局面を遡って調べる。
+    // do_move()で記録した直近の反復の種類と距離を使う。
     //
-    // 1. ENABLE_QUICK_DRAWがdefineされている時(大会用に少しでも強くしたい時)
-    // plyは無視される。遡る手数は16手固定。
+    // 1. 簡易判定 (ENABLE_QUICK_DRAW=1)
+    // plyは無視される。ルート以前との一致も2回目から採用する。
     //
-    // 2. ENABLE_QUICK_DRAWがdefineされていない時(正確に千日手の判定を行いたい時)
-    // 遡る手数は、set_max_repetition_ply()で設定された手数だけ遡る。
+    // 2. 通常判定 (ENABLE_QUICK_DRAW=0)
+    // do_move()で設定上限まで遡って計算した繰り返し情報を使う。
     // ply         : rootからの手数。3回目の同一局面の出現まではrootよりは遡って千日手と判定しない。4回目は判定する。
     RepetitionState is_repetition(int ply = 16) const;
 
-    // is_repetition()の、千日手が見つかった時に、現局面から何手遡ったかを返すバージョン。
-    // REPETITION_NONEではない時は、found_plyにその値が返ってくる。	// ※　定跡生成の時にしか使わない。
+    // 千日手が見つかったとき、現局面から何手遡ったかをfound_plyにも返す版。
+    // 簡易判定は、設定上限に加えて引数plyでも遡り範囲を制限する。
+    // 通常判定は計算済みの繰り返し情報を使う。定跡生成で使用する。
     RepetitionState is_repetition(int ply, int& found_ply) const;
 
-#if !defined(ENABLE_QUICK_DRAW)
-    // Tests whether there has been at least one repetition
-    // of positions since the last capture or pawn move.
+#if !ENABLE_QUICK_DRAW
+    // Tests whether there has been at least one repetition within the retained history.
+    // 保持履歴の範囲で、計算済みの繰り返し情報を調べる。
+    // 遡る範囲はMAX_REPETITION_PLY・最後のnull moveからの手数・保持履歴長で制限する。
     bool has_repeated() const;
 #endif
 #endif
@@ -847,6 +809,20 @@ class Position {
     Value non_pawn_material(Color c) const;
     Value non_pawn_material() const;
 #endif
+    // 反復判定で保持履歴を遡れる手数。将棋版は捕獲・歩の移動ではリセットしない。
+    int   rep_window() const;
+#if !STOCKFISH
+#if defined(USE_MATE_DFPN)
+    // 保持履歴の局面キーを取得する。0は現在局面、範囲外はfalse。
+    bool mate_history_key(int distance, HASH_KEY& result) const;
+    // 保持された過去局面のキーと手番側の王手状態。保持範囲外はfalse。
+    bool mate_history_key_and_check(int distance, HASH_KEY& result, bool& checked) const;
+#endif // defined(USE_MATE_DFPN)
+#endif // !STOCKFISH
+#if STOCKFISH
+    bool  dtz_is_dtm() const;  // Pawnless && (3-men || 4-men-minors-only)
+    // 歩がなく、3駒または小駒のみの4駒の局面。
+#endif
 
     // Position consistency check, for debugging
 	// デバッグのために局面の一貫性のチェック
@@ -854,25 +830,60 @@ class Position {
 
 	bool pos_is_ok() const;
 
-	// 盤面を180°回転させる。
-	void flip();
+#if STOCKFISH
+    bool                            material_key_is_ok() const;
+#endif
+    // 将棋では盤面を180°回転させ、先後を交換する。局面の再設定に失敗したらエラーを返す。
+    std::optional<PositionSetError> flip();
 
-    // 現在の局面に対応するStateInfoを返す。
-    // たとえば、state()->capturedPieceであれば、前局面で捕獲された駒が格納されている。
-    StateInfo* state() const;
+#if !STOCKFISH
+#if defined(USE_MATERIAL_VALUE)
+    // 差分更新された駒割り。先手側から見た値を返す。
+    Value material_value() const;
+#endif
 
+    static constexpr usize MAX_HIST = POSITION_HISTORY_SIZE;
+    // 最大深さまで探索してもルート以前の履歴を上書きしない。
+    static_assert(MAX_REPETITION_PLY >= 0 && MAX_REPETITION_PLY < POSITION_HISTORY_SIZE - MAX_PLY);
+#if defined(YANEURAOU_MATE_ENGINE)
+    usize remaining_state_capacity() const { return MAX_HIST - 1 - stateIdx; }
+#endif
+#endif
+    // Copy only the history needed by shogi repetition detection.
+    // 千日手判定に必要な過去の履歴を、自分の領域へコピーする。
+    void copy_state_infos(const Position& other);
+#if !STOCKFISH
+    void copy_from(const Position& other);
+#if defined(USE_MATE_DFPN)
+    // 保持履歴を切り詰めずコピーする。上限・必要な将来手数に収まらない場合は変更せずfalse。
+    // reset_to_root()は通常のcopy_from()用であり、このコピーに対しては使えない。
+    bool copy_mate_history_from(const Position& other, usize history_limit, usize future_states);
+    // 現局面を新たな根とし、それ以前の反復履歴を引き継がない。
+    bool copy_mate_root_from(const Position& other, usize future_states);
+    // copy_mate_history_from()後のプレイアウトから根へ戻す。
+    // undo_move()せず進んだ手数で履歴の上書きを判定するため、途中で巻き戻してはならない。
+    // 通常版はリングを上書きした場合に履歴を再コピーする。
+    void reset_to_mate_root(const Position& root);
+#endif // defined(USE_MATE_DFPN)
+    // Used for repeated UCT rollouts after copy_from(), without copying history again.
+    // copy_from()後のUCT反復では、履歴を再コピーせず盤面と履歴の位置だけ戻す。
+    void reset_to_root(const Position& root);
+#endif
+
+#if STOCKFISH
+    void put_piece(Piece pc, Square s, DirtyThreats* const dts = nullptr);
+    void remove_piece(Square s, DirtyThreats* const dts = nullptr);
+    void swap_piece(Square s, Piece pc, DirtyThreats* const dts = nullptr);
+#else
 	// put_piece()やremove_piece()を用いたときは、最後にupdate_bitboards()を呼び出して
     // bitboardの整合性を保つこと。
-    // また、put_piece_simple()は、put_piece()の王の升(kingSquare)を更新しない版。do_move()で用いる。
 
-    // 駒を配置して、内部的に保持しているBitboard、pieceCountも更新する。
+    // 駒を配置し、駒種別・先後別の基本Bitboardを更新する。合成Bitboardはupdate_bitboards()で更新する。
     /*
 		⚠ : kingを配置したときには、このクラスのkingSqaure[]を更新しないといけないが、
 			  この関数のなかでは行っていないので呼び出し側で更新すること。
 			  (StockfishはkingSquare[]を持っていないのでStockfishにはこれに該当する処理はない。)
 
-		⚠ :  evalListのほうの更新もこの関数のなかでは行っていないので必要ならば
-			   呼び出し側で更新すること。
 		例) 
 			if (type_of(pc) == KING)
 				kingSquare[color_of(pc)] = sq;
@@ -883,21 +894,9 @@ class Position {
 
     // 駒を盤面から取り除き、内部的に保持しているBitboardも更新する。
     void remove_piece(Square sq);
+#endif
 
 #if !STOCKFISH
-	// put_pieceの手駒版
-    /*
-		📓 pieceCountについて。
-
-		盤面への駒の配置を put_piece(),remove_piece(),put_hand_piece(),remove_hand_piece()の
-		4つだけを用いれば、pieceCount[]は正しく更新される。
-	*/
-    void put_hand_piece(Color c, PieceType pt);
-
-	// remove_pieceの手駒版
-    // 💡 pieceCountもきちんと更新する。
-    void remove_hand_piece(Color c, PieceType pt);
-
     // put_piece(),remove_piece()を用いたあとに呼び出す必要がある。
     // 📝 やねうら王ではHDKのような駒が合成されたBitboardを用いるため。
     void update_bitboards();
@@ -908,35 +907,8 @@ class Position {
     void update_kingSquare();
 #endif
 
+#if !STOCKFISH
 	// --- misc
-
-	// ピンされているc側の駒。下手な方向に移動させるとc側の玉が素抜かれる。
-	// 手番側のpinされている駒はpos.pinned_pieces(pos.side_to_move())のようにして取得できる。
-	// LONG_EFFECT_LIBRARYを使うときのmateルーチンで使用しているので消さないで！
-	Bitboard pinned_pieces(Color c) const { ASSERT_LV3(is_ok(c)); return st->blockersForKing[c] & pieces(c); }
-
-	// ↑のtemplate版
-	template<Color C>
-	Bitboard pinned_pieces() const { ASSERT_LV3(is_ok(C)); return st->blockersForKing[C] & pieces<C>(); }
-
-	// avoidで指定されている遠方駒は除外して、pinされている駒のbitboardを得る。
-	// ※利きのない1手詰め判定のときに必要。
-	Bitboard pinned_pieces(Color c, Square avoid) const { return c == BLACK ? pinned_pieces<BLACK>(avoid) : pinned_pieces<WHITE>(avoid); }
-
-	template<Color C>
-	Bitboard pinned_pieces(Square avoid) const;
-
-	// fromからtoに駒が移動したものと仮定して、pinを得る
-	// ※利きのない1手詰め判定のときに必要。
-	Bitboard pinned_pieces(Color c, Square from, Square to) const
-	{
-		return c == BLACK ? pinned_pieces<BLACK>(from,to) : pinned_pieces<WHITE>(from,to);
-	}
-
-	// ↑のtemplate版
-	template<Color C>
-	Bitboard pinned_pieces(Square from, Square to) const;
-
 
 	// 手番側の駒をfromからtoに移動させると素抜きに遭うのか？
 	bool discovered(Square from, Square to, Square ourKing, const Bitboard& pinned) const
@@ -949,32 +921,8 @@ class Position {
 			&& !aligned(from, to , ourKing); // 3)
 	}
 
-	// 現局面で指し手がないかをテストする。指し手生成ルーチンを用いるので速くない。探索中には使わないこと。
+	// 現局面に合法手がないかを調べる。指し手生成を伴うため、探索中は最大手数超過時などに限って使う。
 	bool is_mated() const;
-
-	// 捕獲する指し手か、成りの指し手であるかを判定する。
-	bool capture_or_promotion(Move m) const { return m.is_promote() || capture(m); }
-
-	// 歩の成る指し手であるか？
-	bool pawn_promotion(Move m) const
-	{
-		// 移動させる駒が歩かどうかは、Moveの上位16bitを見れば良い
-		return (m.is_promote() && raw_type_of(moved_piece_after(m)) == PAWN);
-	}
-
-	// 捕獲する指し手か、歩の成りの指し手であるかを返す。
-	bool capture_or_pawn_promotion(Move m) const
-	{
-		return pawn_promotion(m) || capture(m);
-	}
-
-	// 捕獲か価値のある駒の成り。(歩、角、飛車)
-	bool capture_or_valuable_promotion(Move m) const
-	{
-		// 歩の成りを角・飛車の成りにまで拡大する。
-		auto pr = raw_type_of(moved_piece_after(m));
-		return (m.is_promote() && (pr == PAWN || pr == BISHOP || pr == ROOK)) || capture(m);
-	}
 
 	// 入玉時の宣言勝ち
     /*
@@ -988,25 +936,26 @@ class Position {
 	// 入玉の宣言勝ちのルールを設定する。このルールに基づいて入玉の計算が行われる。
 	// 現在の盤面を見て、平手から足りない駒を計算するので、現在の盤面は適切に設定されている必要がある。
 	// 📝 start_searching()のなかで設定すると良いと思う。
-    void set_ekr(EnteringKingRule ekr) {
-        this->ekr = ekr;
-        update_entering_point();
-    }
+    void set_ekr(EnteringKingRule ekr);
+
+    // 探索開始時に設定し、その探索中は変更しない。Position::set()後に設定する。
+    void set_generate_all_legal_moves(bool enabled) { generateAllLegalMoves = enabled; }
+    bool generate_all_legal_moves() const { return generateAllLegalMoves; }
 
 	// -- sfen化ヘルパ
   // packされたsfenを得る。引数に指定したバッファに返す。
   // gamePlyはpackに含めない。
-	void sfen_pack(PackedSfen& sfen);
+	void sfen_pack(PackedSfen& sfen) const;
 
 	// packされたsfenを解凍する。sfen文字列が返る。
-	// gamePly = 0となる。
+	// gamePly = 0となる。不正なデータでは空文字列を返す。
 	static std::string sfen_unpack(const PackedSfen& sfen);
 
 	// ↑sfenを経由すると遅いので直接packされたsfenをセットする関数を作った。
-	// pos.set(sfen_unpack(data),si); と等価。
-	// 渡された局面に問題があって、エラーのときはTools::Result::SomeErrorを返す。
+	// pos.set(sfen_unpack(data)); と等価。
+	// 成功時は空、復元に失敗したときはPositionSetErrorを返す。
 	// PackedSfenにgamePlyは含まないので復元できない。そこを設定したいのであれば引数で指定すること。
-	Tools::Result set_from_packed_sfen(const PackedSfen& sfen , StateInfo * si , bool mirror=false , int gamePly_ = 0);
+	std::optional<PositionSetError> set_from_packed_sfen(const PackedSfen& sfen , bool mirror=false , int gamePly_ = 0);
 
 	// 盤面と手駒、手番を与えて、そのsfenを返す。
 	static std::string sfen_from_rawdata(Piece board[81], Hand hands[2], Color turn, int gamePly);
@@ -1021,11 +970,12 @@ class Position {
 #if defined(USE_BOARD_EFFECT_PREV)
 	// 前局面のboard_effect（評価値の差分計算用）
 
-	// 構造的には、StateInfoが持つべきなのだが、探索のほうで
-	// do_move()して次のnodeのsearch()が呼び出された直後にしかevaluate()は
-	// 呼び出さないので、do_move()でこの利きをboard_effectからコピーすれば
-	// KPE9の差分計算で困ることはない。
+	// do_move()で着手前のboard_effectをコピーする。
+	// StateInfoごとの履歴ではなく1局面分の領域なので、次のdo_move()で上書きされる。
+	// 差分計算で使う際は、この領域が対象の着手に対応している必要がある。
 	LongEffect::ByteBoard board_effect_prev[COLOR_NB];
+	// undoやnull moveの後は、保存した利きが現局面の直前に対応するとは限らない。
+	bool board_effect_prev_valid = false;
 #endif
 
 	// 長い利き(これは先後共用)
@@ -1035,12 +985,6 @@ class Position {
 
 	// --- デバッグ用の出力
 
-#if defined(KEEP_LAST_MOVE)
-  // 開始局面からこの局面にいたるまでの指し手を表示する。
-	std::string moves_from_start() const { return moves_from_start(false); }
-	std::string moves_from_start_pretty() const { return moves_from_start(true); }
-	std::string moves_from_start(bool is_pretty) const;
-#endif
 
 	// 盤面を出力する。(USI形式ではない) デバッグ用。
 	friend std::ostream& operator<<(std::ostream& os, const Position& pos);
@@ -1048,12 +992,15 @@ class Position {
 	// UnitTest
 	static void UnitTest(Test::UnitTester& tester, IEngine& engine);
 
+#endif
+
 private:
     // Initialization helpers (used while setting up a position)
 	 // 初期化用のヘルパー（局面を設定する際に使用）
 
 #if STOCKFISH
 	void set_castling_right(Color c, Square rfrom);
+    Key  compute_material_key() const;
 #endif
 
 	// StateInfoの初期化。Position::set()のタイミングで行われる。
@@ -1068,32 +1015,38 @@ private:
 	void set_extra_bitboards() const;
 
 	template <bool doNullMove>
-	void set_extra_bitboards() const
-	{
-		sideToMove == BLACK ? set_extra_bitboards<doNullMove, BLACK>() : set_extra_bitboards<doNullMove, WHITE>();
-	}
+	void set_extra_bitboards() const;
 #endif
+    void compute_threats() const;
 
 #if STOCKFISH
-	// Other helpers
-    void move_piece(Square from, Square to);
+    // Other helpers
+    // その他のヘルパー。
+    template<bool ComputeRay = true>
+    void update_piece_threats(Piece               pc,
+                              bool                putPiece,
+                              Square              s,
+                              DirtyThreats* const dts,
+                              Bitboard            noRaysContaining = -1ULL) const;
+    void move_piece(Square from, Square to, DirtyThreats* const dts = nullptr);
     template<bool Do>
-    void do_castling(Color             us,
-                     Square            from,
-                     Square&           to,
-                     Square&           rfrom,
-                     Square&           rto,
-                     DirtyPiece* const dp = nullptr);
+    void do_castling(Color               us,
+                     Square              from,
+                     Square&             to,
+                     Square&             rfrom,
+                     Square&             rto,
+                     DirtyThreats* const dts = nullptr,
+                     DirtyPiece* const   dp  = nullptr);
     template<bool AfterMove = false>
-    HASH_KEY adjust_key50(HASH_KEY k) const;
-
+    Key adjust_key50(Key k) const;
 #endif
 
+#if !STOCKFISH
 	// do_move()の先後分けたもの。内部的に呼び出される。
     template<Color Us, typename T>
-    void do_move_impl(Move m, StateInfo& st, bool givesCheck, const T* tt,
+    void do_move_impl(Move m, bool givesCheck, const T* tt,
                        const SharedHistories* history
-#if defined(EVAL_SFNN)
+#if defined(EVAL_SFNN) || defined(EVAL_NNUE) || defined(EVAL_KPPT) || defined(EVAL_KPP_KKPT)
                        , Eval::DirtyPiece* dirty
 #endif
                        );
@@ -1102,7 +1055,7 @@ private:
     template<Color Us>
     void undo_move_impl(Move m);
 
-	// 📝 update_entering_point()は、現在の盤面から、事前にset_ekr_ruleで設定されたルールに基づき、
+	// 📝 update_entering_point()は、現在の盤面から、set_ekr()で設定されたルールに基づき、
 	//     入玉に必要な駒点を計算し、enteringKingPoint[]に設定する。
 	//     ここで設定された値が、DeclarationWin()の時に用いられる。
 
@@ -1111,52 +1064,31 @@ private:
 	int enteringKingPoint[COLOR_NB];
 
 
-#if defined (USE_EVAL_LIST)
-	// --- 盤面を更新するときにEvalListの更新のために必要なヘルパー関数
 
-	// c側の手駒ptの最後の1枚のBonaPiece番号を返す
-	Eval::BonaPiece bona_piece_of(Color c, PieceType pt) const {
-		// c側の手駒ptの枚数
-		int ct = hand_count(hand[c], pt);
-		ASSERT_LV3(ct > 0);
-		return (Eval::BonaPiece)(Eval::kpp_hand_index[c][pt].fb + ct - 1);
-	}
 
-	// c側の手駒ptの(最後の1枚の)PieceNumberを返す。
-	PieceNumber piece_no_of(Color c, PieceType pt) const { return evalList.piece_no_of_hand(bona_piece_of(c, pt)); }
-
-	// 盤上のsqの升にある駒のPieceNumberを返す。
-	PieceNumber piece_no_of(Square sq) const
-	{
-		ASSERT_LV3(piece_on(sq) != NO_PIECE);
-		PieceNumber n = evalList.piece_no_of_board(sq);
-		ASSERT_LV3(is_ok(n));
-		return n;
-	}
-#else
-	// 駒番号を使わないとき用のダミー
-	PieceNumber piece_no_of(Color c, Piece pt) const { return PIECE_NUMBER_ZERO; }
-	PieceNumber piece_no_of(Piece pc, Square sq) const { return PIECE_NUMBER_ZERO; }
-	PieceNumber piece_no_of(Square sq) const { return PIECE_NUMBER_ZERO; }
 #endif
 
-	// --------------------
-    //    Data members
-    // --------------------
+    // Data members
+    // データメンバー。
 
 	// 盤面、81升分の駒 + 1
+#if STOCKFISH
+    std::array<Piece, SQUARE_NB>        board;
+    std::array<Bitboard, PIECE_TYPE_NB> byTypeBB;
+#else
     std::array<Piece, SQ_NB_PLUS1>    board;
 
 	// 駒が存在する升を表すBitboard。先後混在。
     // pieces()の引数と同じく、ALL_PIECES,HDKなどのPieceで定義されている特殊な定数が使える。
     std::array<Bitboard, PIECE_BB_NB> byTypeBB;
+#endif
 
-    // 盤上の先手/後手/両方の駒があるところが1であるBitboard
+    // 盤上の先手・後手の駒を色別に保持する2要素のBitboard配列。
+    // 両方の色を合わせた盤面はbyTypeBB[ALL_PIECES]で保持する。
     std::array<Bitboard, COLOR_NB>    byColorBB;
 
 #if STOCKFISH
-    // 各駒の数
-	// 💡 手駒も含む。後手の手駒は、後手のPieceとみなしてカウントする。
+    // Stockfish側の駒数カウンター。将棋版では保持しない。
     int pieceCount[PIECE_NB];
 	// ⇨  やねうら王では使わないことにした。
 
@@ -1165,11 +1097,6 @@ private:
     Bitboard castlingPath[CASTLING_RIGHT_NB];
 #endif
 
-	// 現局面に対応するStateInfoのポインタ。
-    // do_move()で次の局面に進むときは次の局面のStateInfoへの参照をdo_move()の引数として渡される。
-    //   このとき、undo_move()で戻れるようにStateInfo::previousに前のstの値を設定しておく。
-    // undo_move()で前の局面に戻るときはStateInfo::previousから辿って戻る。
-    StateInfo* st;
 
 	// 初期局面からの手数(初期局面 == 1)
     int gamePly;
@@ -1179,6 +1106,7 @@ private:
 
 #if STOCKFISH
     bool chess960;
+    Dirties scratchDirties;
 #else
     // 手駒
     Hand hand[COLOR_NB];
@@ -1186,15 +1114,44 @@ private:
     // 玉の位置
     Square kingSquare[COLOR_NB];
 
-	// set_max_repetition_ply()で設定される、千日手の最大遡り手数
-    static int max_repetition_ply /* = 16 */;
-
-#if defined(USE_EVAL_LIST)
-    // 評価関数で用いる駒のリスト
-    Eval::EvalList evalList;
+    // 不成の省略に関する、その探索中の設定。
+    bool generateAllLegalMoves = false;
+#if defined(GPS_PACKED_EFFECT_STUDY)
+    mutable GpsPackedEffect gps_effect_board;
+#if defined(GPS_LAZY_PROBE_STUDY)
+    bool gps_probe_suspended = false;
+#endif
+#endif
+#if defined(GPS_OSL_HASH_STUDY)
+    mutable Mate::GpsDfpn::OslHashKeyStudy gps_osl_hash_key_;
+#endif
 #endif
 
+#if STOCKFISH
+    u16        stateIdx;
+    StateInfo* st;
+    StateInfo  stateInfos[MAX_HIST];
+#else
+    // State storage is last: copying the board must not copy the entire ring.
+    // 状態の領域は末尾に置き、盤面だけのコピーにリング全体を巻き込まない。
+    // Keep a logical index; mask only when accessing the ring. This also bounds valid history.
+    // 添字は論理的に数え、配列アクセス時だけマスクする。有効な履歴長もこの添字から得る。
+    usize stateIdx = 0;
+    StateInfo* st = nullptr;
+#if !defined(YANEURAOU_MATE_ENGINE)
+    static_assert(MAX_HIST >= MAX_PLY + 17);
 #endif
+    StateInfo stateInfos[MAX_HIST];
+    // 手駒の枚数を更新する。盤上の駒にはput_piece()/remove_piece()を使う。
+    void put_hand_piece(Color c, PieceType pt);
+    void remove_hand_piece(Color c, PieceType pt);
+
+    void reset_state();
+    StateInfo* push_state();
+    void pop_state();
+    StateInfo* previous_state(usize distance = 1) const;
+#endif
+
 };
 
 
@@ -1208,27 +1165,28 @@ inline Piece Position::piece_on(Square s) const {
     return board[s];
 }
 
+#if STOCKFISH
+inline const std::array<Piece, SQUARE_NB>& Position::piece_array() const { return board; }
+#else
 inline const std::array<Piece, SQ_NB_PLUS1>& Position::piece_array() const { return board; }
+#endif
 
 inline bool Position::empty(Square s) const { return piece_on(s) == NO_PIECE; }
 
-inline Piece Position::moved_piece(Move m) const {
 #if STOCKFISH
-    return piece_on(m.from_sq());
+inline Piece Position::moved_piece(Move m) const { return piece_on(m.from_sq()); }
 #else
-    // 📝 Stockfishでは移動させた駒(moved_piece_before())を期待しているが、
-    //     moved_piece_after()にしたほうが強いっぽいので、やねうら王では
-    //     moved_piece()は、moved_piece_after()のaliasとする。
-
-	return moved_piece_after(m);
-#endif
+inline Piece Position::moved_piece(Move m) const {
+    // Stockfishは盤上の移動前の駒を返すが、将棋版はMoveに保持した成り後の駒を返す。
+    // Move::none()に対しても呼ばれるため、通常手であるというassertは置かない。
+    return m.moved_after_piece();
 }
+#endif
 
 inline Bitboard Position::pieces() const { return byTypeBB[ALL_PIECES]; }
 
 template<typename... PieceTypes>
 inline Bitboard Position::pieces(PieceTypes... pts) const {
-	// 🤔 fold expressionで実装する。
     return (byTypeBB[pts] | ...);
 }
 
@@ -1261,7 +1219,7 @@ inline Square Position::square(Color c) const {
     // やねうら王ではPt == KINGしか許容しない。
     static_assert(Pt == KING);
 
-    // 📝 やねうら王では、lsb()が重いのでこれを使わない実装を考える。
+    // 玉の位置は着手・局面設定時に保持しておき、lsb()を使わず取得する。
     return kingSquare[c];
 }
 #endif
@@ -1282,7 +1240,41 @@ inline Square Position::castling_rook_square(CastlingRights cr) const {
 }
 #endif
 
-inline Bitboard Position::attackers_to(Square sq) const { return attackers_to(sq, pieces()); }
+inline Bitboard Position::attackers_to(Square s) const { return attackers_to(s, pieces()); }
+
+// includes X-ray attacks through the king of color ~c
+// ~c側の玉を透過するX線の利きも含む。呼び出し側でその玉をoccupiedから除く。
+// occupiedにpieces()を渡すと、玉で遮断される従来の通常の利きを返す。
+inline Bitboard Position::xattacks_by(PieceType pt, Color c, Bitboard occupied) const {
+
+    if (pt == PAWN)
+        return c == WHITE ? pawn_attacks_bb<WHITE>(pieces(WHITE, PAWN))
+                          : pawn_attacks_bb<BLACK>(pieces(BLACK, PAWN));
+    else
+    {
+        Bitboard threats   = 0;
+        Bitboard attackers = pieces(c, pt);
+        while (attackers)
+#if STOCKFISH
+            threats |= Attacks::attacks_bb(pt, pop_lsb(attackers), occupied);
+#else
+            // 将棋は香・桂・銀・金などの向きが手番で変わるため、駒種に手番を付けて渡す。
+            threats |= Attacks::attacks_bb(make_piece(c, pt), attackers.pop_lsb(), occupied);
+#endif
+        return threats;
+    }
+}
+
+inline Bitboard Position::threats_by(PieceType pt) const {
+#if !STOCKFISH
+    // 金・と金・成香・成桂・成銀の利きはGOLDSにまとめている。
+    ASSERT_LV3(pt != GOLD && pt != PRO_PAWN && pt != PRO_LANCE
+               && pt != PRO_KNIGHT && pt != PRO_SILVER);
+#endif
+    if (!st->threats[ALL_PIECES])
+        compute_threats();
+    return st->threats[pt];
+}
 
 inline Bitboard Position::checkers() const { return st->checkersBB; }
 
@@ -1290,30 +1282,47 @@ inline Bitboard Position::blockers_for_king(Color c) const { return st->blockers
 
 inline Bitboard Position::pinners(Color c) const { return st->pinners[c]; }
 
+#if STOCKFISH
+inline Bitboard Position::check_squares(PieceType pt) const { return st->checkSquares[pt]; }
+#else
 inline Bitboard Position::check_squares(PieceType pt) const {
     ASSERT_LV3(pt != NO_PIECE_TYPE && pt < PIECE_TYPE_NB);
     return st->checkSquares[pt];
 }
-
-#if STOCKFISH
-inline HASH_KEY Position::key() const { return adjust_key50(st->key); }
-
-template<bool AfterMove>
-inline HASH_KEY Position::adjust_key50(HASH_KEY k) const {
-    return st->rule50 < 14 - AfterMove ? k : k ^ make_key((st->rule50 - (14 - AfterMove)) / 8);
-}
-#else
-inline HASH_KEY Position::key() const { return st->key(); }
 #endif
 
+#if STOCKFISH
+inline Key Position::key() const { return adjust_key50(st->key); }
+
+template<bool AfterMove>
+inline Key Position::adjust_key50(Key k) const {
+    return st->rule50 < 14 - AfterMove ? k : k ^ make_key((st->rule50 - (14 - AfterMove)) / 8) << 1;
+}
+
+#else
+inline HASH_KEY Position::key() const { return st->key(); }
+
+inline HASH_KEY Position::board_key() const { return st->board_key; }
+#endif
+
+#if STOCKFISH
+inline Key Position::pawn_key() const { return st->pawnKey ^ sideToMove; }
+
+inline Key Position::material_key() const { return st->materialKey; }
+
+inline Key Position::minor_piece_key() const { return st->minorPieceKey ^ sideToMove; }
+
+inline Key Position::non_pawn_key(Color c) const { return st->nonPawnKey[c] ^ sideToMove; }
+
+#else
 #if defined(USE_PARTIAL_KEY)
-inline HASH_KEY Position::pawn_key() const { return st->pawnKey; }
+inline HASH_KEY Position::pawn_key() const { return st->pawnKey ^ HASH_KEY(sideToMove); }
 
 inline HASH_KEY Position::material_key() const { return st->materialKey; }
 
-inline HASH_KEY Position::minor_piece_key() const { return st->minorPieceKey; }
+inline HASH_KEY Position::minor_piece_key() const { return st->minorPieceKey ^ HASH_KEY(sideToMove); }
 
-inline HASH_KEY Position::non_pawn_key(Color c) const { return st->nonPawnKey[c]; }
+inline HASH_KEY Position::non_pawn_key(Color c) const { return st->nonPawnKey[c] ^ HASH_KEY(sideToMove); }
 #else
 
 // 使わないのでダミーの値を返すようにしておく。
@@ -1321,13 +1330,19 @@ inline HASH_KEY Position::non_pawn_key(Color c) const { return st->nonPawnKey[c]
 inline HASH_KEY Position::pawn_key() const { return HASH_KEY(); }
 inline HASH_KEY Position::material_key() const { return HASH_KEY(); }
 inline HASH_KEY Position::minor_piece_key() const { return HASH_KEY(); }
-inline HASH_KEY Position::non_pawn_key(Color c) const { return HASH_KEY(); }
+inline HASH_KEY Position::non_pawn_key(Color) const { return HASH_KEY(); }
+
+#endif
 
 #endif
 
 #if STOCKFISH
 inline Value Position::non_pawn_material(Color c) const { return st->nonPawnMaterial[c]; }
+#endif
 
+inline int Position::rep_window() const { return st->repWindow; }
+
+#if STOCKFISH
 inline Value Position::non_pawn_material() const {
     return non_pawn_material(WHITE) + non_pawn_material(BLACK);
 }
@@ -1339,6 +1354,11 @@ inline int Position::game_ply() const { return gamePly; }
 inline int Position::rule50_count() const { return st->rule50; }
 
 inline bool Position::is_chess960() const { return chess960; }
+
+inline bool Position::dtz_is_dtm() const {
+    return !count<PAWN>()
+        && (count<ALL_PIECES>() == 3 || (count<ALL_PIECES>() == 4 && !pieces(QUEEN, ROOK)));
+}
 
 inline bool Position::capture(Move m) const {
     assert(m.is_ok());
@@ -1363,8 +1383,7 @@ inline bool Position::capture(Move m) const {
 // 捕獲段階で生成される指し手ならtrueを返す。Stockfishではクイーンへの成りも含み、
 // 重複生成を避けるため、捕獲段階の指し手生成と判定条件を一致させる必要がある。
 // 将棋側は捕獲段階で実際の捕獲だけを生成するため、capture()と同じ判定にする。
-inline bool Position::capture_stage(Move m) const
-{
+inline bool Position::capture_stage(Move m) const {
 #if STOCKFISH
     assert(m.is_ok());
 
@@ -1380,9 +1399,7 @@ inline bool Position::capture_stage(Move m) const
 #else
 
     // 📊　V7.73y3とy4,y5の比較。
-    //      return capture_or_valuable_promotion(m);
-    //      return capture_or_pawn_promotion(m);
-    //      よりは、単にcapture()にするのが良かった。
+    //      捕獲に歩・角・飛車の成りを含める案よりも、単にcapture()にするのが良かった。
 
     return capture(m);
 #endif
@@ -1390,7 +1407,65 @@ inline bool Position::capture_stage(Move m) const
 
 inline Piece Position::captured_piece() const { return st->capturedPiece; }
 
-// 駒を配置して、内部的に保持しているBitboard、pieceCountも更新する。
+#if STOCKFISH
+inline void Position::put_piece(Piece pc, Square s, DirtyThreats* const dts) {
+    board[s] = pc;
+    byTypeBB[ALL_PIECES] |= byTypeBB[type_of(pc)] |= s;
+    byColorBB[color_of(pc)] |= s;
+    pieceCount[pc]++;
+    pieceCount[make_piece(color_of(pc), ALL_PIECES)]++;
+
+    if (dts)
+        update_piece_threats(pc, true, s, dts);
+}
+
+inline void Position::remove_piece(Square s, DirtyThreats* const dts) {
+    Piece pc = board[s];
+
+    if (dts)
+        update_piece_threats(pc, false, s, dts);
+
+    byTypeBB[ALL_PIECES] ^= s;
+    byTypeBB[type_of(pc)] ^= s;
+    byColorBB[color_of(pc)] ^= s;
+    board[s] = NO_PIECE;
+    pieceCount[pc]--;
+    pieceCount[make_piece(color_of(pc), ALL_PIECES)]--;
+}
+
+inline void Position::move_piece(Square from, Square to, DirtyThreats* const dts) {
+    Piece    pc     = board[from];
+    Bitboard fromTo = from | to;
+
+    if (dts)
+        update_piece_threats(pc, false, from, dts, fromTo);
+
+    byTypeBB[ALL_PIECES] ^= fromTo;
+    byTypeBB[type_of(pc)] ^= fromTo;
+    byColorBB[color_of(pc)] ^= fromTo;
+    board[from] = NO_PIECE;
+    board[to]   = pc;
+
+    if (dts)
+        update_piece_threats(pc, true, to, dts, fromTo);
+}
+
+inline void Position::swap_piece(Square s, Piece pc, DirtyThreats* const dts) {
+    Piece old = board[s];
+
+    remove_piece(s);
+
+    if (dts)
+        update_piece_threats<false>(old, false, s, dts);
+
+    put_piece(pc, s);
+
+    if (dts)
+        update_piece_threats<false>(pc, true, s, dts);
+}
+
+#else
+// 駒を配置し、駒種別・先後別の基本Bitboardを更新する。合成Bitboardはupdate_bitboards()で更新する。
 inline void Position::put_piece(Piece pc, Square s) {
 
 	board[s] = pc;
@@ -1403,11 +1478,6 @@ inline void Position::put_piece(Piece pc, Square s) {
 	// 先手・後手の駒のある場所を示すoccupied bitboardの更新
     byColorBB[color_of(pc)] |= s;
 
-#if STOCKFISH
-	// 駒のカウント
-    pieceCount[pc]++;
-    pieceCount[make_piece(color_of(pc), ALL_PIECES)]++;
-#endif
 }
 
 // 駒を盤面から取り除き、内部的に保持しているBitboardも更新する。
@@ -1418,36 +1488,17 @@ inline void Position::remove_piece(Square s) {
     byTypeBB[type_of(pc)] ^= s;
     byColorBB[color_of(pc)] ^= s;
     board[s] = NO_PIECE;
-#if STOCKFISH
-    pieceCount[pc]--;
-    pieceCount[make_piece(color_of(pc), ALL_PIECES)]--;
-#endif
 }
 
-inline StateInfo* Position::state() const { return st; }
+// StateInfo内の現在手番側のスナップショットを読む。DFPNでの従来の参照先を維持する。
+inline Hand Position::hand_of() const { return st->hand; }
+
+#if defined(USE_MATERIAL_VALUE)
+inline Value Position::material_value() const { return st->materialValue; }
+#endif
+#endif
 
 #if !STOCKFISH
-
-// put_pieceの手駒版
-inline void Position::put_hand_piece(Color c, PieceType pr)
-{
-	add_hand(hand[c], pr);
-    //pieceCount[make_piece(c, pr)]++;
-    //pieceCount[make_piece(c, ALL_PIECES)]++;
-}
-
-// remove_pieceの手駒版
-inline void Position::remove_hand_piece(Color c, PieceType pr)
-{
-	sub_hand(hand[c], pr);
-    //pieceCount[make_piece(c, pr)]--;
-    //pieceCount[make_piece(c, ALL_PIECES)]--;
-}
-
-
-inline bool is_ok(Position& pos) { return pos.pos_is_ok(); }
-#endif
-
 // 🚧
 
 
@@ -1458,104 +1509,37 @@ inline Bitboard Position::attackers_to(Square sq, const Bitboard& occ) const {
     ASSERT_LV3(is_ok(C) && sq <= SQ_NB);
 
     constexpr Color Them = ~C;
+    const auto [bishopAttacks, rookAttacks] = Attacks::both_attacks_bb(sq, occ);
 
     // clang-format off
 
 	// sの地点に敵駒ptをおいて、その利きに自駒のptがあればsに利いているということだ。
 	// 香の利きを求めるコストが惜しいのでrookEffect()を利用する。
 	return
-		(     (pawnEffect  <Them>(sq)	&  pieces(PAWN)        )
-			| (knightEffect<Them>(sq)	&  pieces(KNIGHT)      )
-			| (silverEffect<Them>(sq)	&  pieces(SILVER_HDK)  )
-			| (goldEffect  <Them>(sq)	&  pieces(GOLDS_HDK)   )
-			| (bishopEffect(sq, occ)	&  pieces(BISHOP_HORSE))
-			| (rookEffect(sq, occ)		& (pieces(ROOK_DRAGON) | (lanceStepEffect<Them>(sq) & pieces(LANCE))))
-			//  | (kingEffect(sq) & pieces(c, HDK));
+		(     (Attacks::pawnEffect  <Them>(sq)	&  pieces(PAWN)        )
+			| (Attacks::knightEffect<Them>(sq)	&  pieces(KNIGHT)      )
+			| (Attacks::silverEffect<Them>(sq)	&  pieces(SILVER_HDK)  )
+			| (Attacks::goldEffect  <Them>(sq)	&  pieces(GOLDS_HDK)   )
+			| (bishopAttacks	&  pieces(BISHOP_HORSE))
+			| (rookAttacks		& (pieces(ROOK_DRAGON) | (Attacks::lanceStepEffect<Them>(sq) & pieces(LANCE))))
+			//  | (Attacks::kingEffect(sq) & pieces(c, HDK));
 			// →　HDKは、銀と金のところに含めることによって、参照するテーブルを一個減らして高速化しようというAperyのアイデア。
 			) & pieces(C); // 先後混在しているのでc側の駒だけ最後にマスクする。
 	;
     // clang-format on
 }
 
-// c側の駒Ptの利きのある升を表現するBitboardを返す。(MovePickerで用いている。)
-// 遠方駒に関しては盤上の駒を考慮した利き。
-template<Color C, PieceType Pt>
-Bitboard Position::attacks_by() const {
-    if constexpr (Pt == PAWN)
-        return C == WHITE ? pawn_attacks_bb<WHITE>(pieces(WHITE, PAWN))
-                          : pawn_attacks_bb<BLACK>(pieces(BLACK, PAWN));
-    else
-    {
-        Bitboard threats   = Bitboard(ZERO);
-        Bitboard attackers = pieces(C, Pt);
-        while (attackers)
-            threats |= attacks_bb<make_piece(C, Pt)>(attackers.pop(), pieces());
-        return threats;
-    }
+
+#endif
+
+
+#if STOCKFISH
+inline void Position::do_move(Move m) {
+    new (&scratchDirties.dirtyThreats) DirtyThreats;
+    do_move(m, gives_check(m), scratchDirties);
 }
-
-// ピンされているc側の駒。下手な方向に移動させるとc側の玉が素抜かれる。
-// avoidで指定されている遠方駒は除外して、pinされている駒のbitboardを得る。
-template<Color C>
-Bitboard Position::pinned_pieces(Square avoid) const {
-    // clang-format off
-
-	Bitboard b, pinners, result = Bitboard(ZERO);
-    Square   ksq = square<KING>(C);
-
-	// avoidを除外して考える。
-	Bitboard avoid_bb = ~Bitboard(avoid);
-
-	pinners = (
-		(  pieces(ROOK_DRAGON)   & rookStepEffect    (ksq))
-		| (pieces(BISHOP_HORSE)  & bishopStepEffect  (ksq))
-		| (pieces(LANCE)         & lanceStepEffect<C>(ksq)))
-                & avoid_bb & pieces(~C);
-
-	while (pinners)
-	{
-		b = between_bb(ksq, pinners.pop()) & pieces() & avoid_bb;
-		if (!b.more_than_one())
-            result |= b & pieces(C);
-	}
-	return result;
-
-    // clang-format on
-}
-
-// ピンされているc側の駒。下手な方向に移動させるとc側の玉が素抜かれる。
-// fromからtoに駒が移動したものと仮定して、pinを得る
-template<Color C>
-Bitboard Position::pinned_pieces(Square from, Square to) const {
-    // clang-format off
-
-	Bitboard b, pinners, result = Bitboard(ZERO);
-    Square   ksq = square<KING>(C);
-
-	// avoidを除外して考える。
-	Bitboard avoid_bb = ~Bitboard(from);
-
-	pinners = (
-		(  pieces(ROOK_DRAGON)  & rookStepEffect    (ksq))
-		| (pieces(BISHOP_HORSE) & bishopStepEffect  (ksq))
-		| (pieces(LANCE)        & lanceStepEffect<C>(ksq)))
-            & avoid_bb & pieces(~C);
-
-	// fromからは消えて、toの地点に駒が現れているものとして
-	Bitboard new_pieces = (pieces() & avoid_bb) | to;
-	while (pinners)
-	{
-		b = between_bb(ksq, pinners.pop()) & new_pieces;
-		if (!b.more_than_one())
-			result |= b & pieces(C);
-	}
-	return result;
-
-    // clang-format on
-}
-
-
+#endif
 
 } // namespace YaneuraOu
 
-#endif // of #ifndef POSITION_H_INCLUDED
+#endif  // #ifndef POSITION_H_INCLUDED

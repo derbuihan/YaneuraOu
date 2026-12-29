@@ -25,9 +25,10 @@ namespace YaneuraOu {
 
 // 歩の陣形に対するhistoryのサイズ
 constexpr int PAWN_HISTORY_BASE_SIZE   = 8192;  // has to be a power of 2
+                                                // 2の冪である必要がある。
 constexpr int UINT_16_HISTORY_SIZE     = std::numeric_limits<u16>::max() + 1;
 // correction historyのサイズ
-constexpr int CORRHIST_BASE_SIZE       = UINT_16_HISTORY_SIZE;
+constexpr int CORRHIST_BASE_SIZE       = 2 * UINT_16_HISTORY_SIZE;
 constexpr int CORRECTION_HISTORY_LIMIT = 1024;
 constexpr int LOW_PLY_HISTORY_SIZE     = 5;
 
@@ -68,47 +69,33 @@ struct StatsEntry {
 
     operator T() const { return entry; }
 
-	// このStatsEntry(Statsの1要素)に対して"<<"演算子でbonus値の加算が出来るようにしておく。
-	// 値が範囲外にならないように制限してある。
-	void operator<<(int bonus) {
+    // このStatsEntry(Statsの1要素)に対して"<<"演算子でbonus値の加算が出来るようにしておく。
+    // 値が範囲外にならないように制限してある。
+    void operator<<(int bonus) {
 
-		// Make sure that bonus is in range [-D, D]
-		// bonusが[-D,D]の範囲に収まるようにする
+        // Make sure that bonus is in range [-D, D]
+        // bonusが[-D,D]の範囲に収まるようにする
 
-		int clampedBonus = std::clamp(bonus, -D, D);
+        int clampedBonus = std::clamp(bonus, -D, D);
 
         T   val          = *this;
         *this            = val + clampedBonus - val * std::abs(clampedBonus) / D;
 
         ASSERT_LV3(std::abs(T(*this)) <= D);
 
-		// ※　この式は、Stockfishのコードそのまま。
-		// 試行錯誤の結果っぽくて、数学的な根拠はおそらくない。
+        // Stockfishと同じ、履歴の値を[-D,D]に保つ更新式。
+        // b = clampedBonus、v = 更新前の値、a = abs(b) / Dを実数で考える。
+        // b != 0のとき、丸めを除く更新後は(1 - a) * v + a * sign(b) * Dとなる。
+        // bonusの絶対値に応じた割合で、正なら+D、負なら-Dへ近づける。
+        // b == 0なら変化せず、b == Dなら+D、b == -Dなら-Dになる。
+        // 更新前の値が[-D,D]なら、整数除算の丸めを含めても更新後は同じ範囲に収まる。
 
-		// 解説)
-		// 
-		// この式は、
-		// 1) bouns == D (最大値)のとき、右辺が bonus - entry になって、entry == bonud == Dとなる。
-		//     すなわち、絶対にDは超えない。
-		// 2) bonus = entry * k (kは1に近い定数とする) のとき、
-		//     右辺は　k・entry - entry*(k・entry)/D = k・entry ( 1 - entry/D ) となり、entry/D ≒ 0とみなせるとき
-		//      = k・entry = bonus となり、単なるbonusをentryに加算している意味になる。
-		//
-		// つまり、entryにbonusを加算するのだけど、その結果がDを超えないようにちょっと減算してくれるような式になっている。
-		//
-		// 性質)
-		// ・自然にゼロ方向に引っ張られる
-		// ・絶対値がDを超えないように注意しながらentryにbonusを加算する
-		//
-		// 📝 指数移動平均(EMA)みたいなことがしたい。
-		//     しかし、EMAだと制限Dを超えてしまうことがある。Dの範囲を守りながらEMAするには上記のような更新式になる。
-
-	}
+    }
 };
 
 enum StatsType {
-	NoCaptures,
-	Captures
+    NoCaptures,
+    Captures
 };
 
 template<typename T, int D, usize... Sizes>
@@ -122,36 +109,38 @@ using AtomicStats = MultiArray<StatsEntry<T, D, true>, Sizes...>;
 // the per-thread allocation count of T.
 
 // DynStats は Stats の動的サイズ配列で、
-// 全スレッド数に応じてスケールする必要がある、スレッド間で共有される履歴情報のために使われます。
+// スレッド数に応じてスケールする必要がある、スレッド間で共有される履歴情報のために使われます。
 // SizeMultiplier は、スレッド1本あたりに確保される T の個数を表します。
 
-// 📓 TをSizeMultiplier分確保。
+// 📓 Tをs × SizeMultiplier個確保する。sにはスレッド数を2の冪に切り上げた値を渡す。
 template<typename T, int SizeMultiplier>
 struct DynStats {
-	// s : スレッド数
+    // s : 確保サイズを決めるスレッド数（2の冪に切り上げ済み）
     explicit DynStats(usize s) :
         size(s * SizeMultiplier),
         data(make_unique_large_page<T[]>(size)) {}
 
     // Sets all values in the range to 0
-	// すべての要素を0にする。
-	// 📓 並列で呼び出すことを想定している。threadIdxがthread id、numaTotalがthreadの総数。 
+    // 範囲内のすべての値を0にする。
+    // 注: Stockfishの原文は0としているが、実装は指定したvalueでこのスレッドの担当範囲を初期化する。
+    // 📓 並列で呼び出すことを想定している。threadIdxはNUMAノード内の番号、
+    //    numaTotalは同じノード内のスレッド数。
     void clear_range(int value, usize threadIdx, usize numaTotal) {
         usize start = u64(threadIdx) * size / numaTotal;
         assert(start < size);
 
-		// 最後のスレッドは、末尾まで。さもなくば、次のスレッドの開始点まで。
+        // 最後のスレッドは、末尾まで。さもなくば、次のスレッドの開始点まで。
         usize end = threadIdx + 1 == numaTotal ? size : u64(threadIdx + 1) * size / numaTotal;
 
         while (start < end)
             data[start++].fill(value);
     }
 
-	// 確保されている配列のサイズ
-	usize get_size() const { return size; }
+    // 確保されている配列のサイズ
+    usize get_size() const { return size; }
 
-	// 配列の要素へのaccessor
-	T&     operator[](usize index) {
+    // 配列の要素へのaccessor
+    T&    operator[](usize index) {
         assert(index < size);
         return data[index];
     }
@@ -161,10 +150,10 @@ struct DynStats {
     }
 
    private:
-	// 確保されている配列のsize
-    usize            size;
+    // 確保されている配列のsize
+    usize             size;
 
-	// 確保されている配列の実体
+    // 確保されている配列の実体
     LargePagePtr<T[]> data;
 };
 
@@ -178,47 +167,49 @@ struct DynStats {
 // reductionや move ordering の判断に使用されます。
 // これは 2 つのテーブル（各手番ごとに1つ）を使用し、手の移動元と移動先のマスでインデックス付けします。
 // 詳細は https://www.chessprogramming.org/Butterfly_Boards を参照してください。
-// 💡 簡単に言うと、fromの駒をtoに移動させることに対するhistory。
+// やねうら王では、手番とMove::raw()の下位16bitを添字とする。
 
 using ButterflyHistory = Stats<i16, 7183, COLOR_NB, UINT_16_HISTORY_SIZE>;
 
 /*
-	 📓 上記のような配列、将棋では添字順を入れ替えて、history[c][to]をhistory[to][c]としたい。
-	     これは、配列の末尾側サイズは2のべき乗になっている方がアドレッシングが簡単で高速なコードが生成されるため。
+	 📓 Move::raw()は指し手の下位16bitを返す。
+	     bit 0～6は移動先、bit 7～13は移動元または打つ駒の種類、
+	     bit 14は駒打ち、bit 15は成りを表す。
+	     駒打ちも通常の移動と区別して記録でき、先後は第1添字のColorで区別する。
 
-	     しかし逆順にしているのを忘れてしまい、Stockfishのコードを参考にする時に色々面倒である。
-
-		 やねうら王V8.60まではwrapper classを用意していたが、管理が複雑になり、Stockfishとの差分が
-		 大きくなるのでやめることにした。
-
-		 move.from_to()を呼び出した時、Stockfishでは 0～SQUARE_NB*SQUARE_NB-1までの値だが、
-	     やねうら王では、0 ～ ((SQUARE_NB+7) * SQUARE_NB - 1)であることに注意。
-	     ⇨ 後者のサイズとして、Move::FROM_TO_SIZEを用いると良い。
-		 ⇨ move::from_to()が削除された。move::raw()でuint16_tが返る。from_toを使う必要がなくなった。
-
-	     また、やねうら王では、ここのfrom_toで用いられるfromは、駒打ちのときに特殊な値になっていて、
-	     盤上のfromとは区別される。そのため、(SQUARE_NB + 7)まで移動元がある。
-
-		 例) from = SQUARE_NB     の時、歩打ち
-			 from = SQUARE_NB + 1 の時、香打ち
-				 …
-		 注) 打ち駒に関して、先手と後手の歩打ちを区別する必要はない。
- 　　		   なぜなら、このButterflyHistoryではその指し手の手番(Color)の区別をしているから。
+	     やねうら王V8.60までは添字順を入れ替えるwrapper classを用意していたが、
+	     管理が複雑でStockfishとの差分も大きいため、現在は使っていない。
 */
 
 // LowPlyHistory is addressed by ply and move's from and to squares, used
 // to improve move ordering near the root
 
-// LowPlyHistoryはplyおよび手の「from」と「to」のマスで管理され、
-// ルート付近での手順の順序を改善するために使用されます。
-// 💡 ply とは 探索開始局面からの手数のこと。
+// LowPlyHistoryは探索開始局面からの手数と指し手を添字とし、
+// ルート付近での指し手の順序付けに使う。
+// やねうら王ではMove::raw()の下位16bitを使うため、移動元・移動先に加え、
+// 駒打ちと成りも区別する。
 
 using LowPlyHistory = Stats<i16, 7183, LOW_PLY_HISTORY_SIZE, UINT_16_HISTORY_SIZE>;
 
-// CapturePieceToHistory is addressed by a move's [piece][to][captured piece type]
-// CapturePieceToHistoryは、指し手の [piece][to][captured piece type]で示される。
+#if STOCKFISH
+using CaptureHistoryEntry = StatsEntry<i16, 10692>;
+#endif
 
-using CapturePieceToHistory = Stats<i16, 10692, PIECE_NB, SQUARE_NB, PIECE_TYPE_NB>;
+// CapturePieceToHistory is addressed by a move's [piece][to][attacked to][captured piece type]
+// 捕獲先への敵の利きの有無ごとに履歴を分ける。
+#if STOCKFISH
+using CapturePieceToHistory = MultiArray<CaptureHistoryEntry, PIECE_NB, SQUARE_NB, 2, PIECE_TYPE_NB>;
+#else
+using CapturePieceToHistory = Stats<i16, 10692, PIECE_NB, SQUARE_NB, 2, PIECE_TYPE_NB>;
+#endif
+
+#if STOCKFISH
+template<typename History>
+auto& capture_entry(History& history, const Position& pos, Move m, Bitboard threats) {
+    const Square to = m.to_sq();
+    return history[pos.moved_piece(m)][to][bool(threats & to)][type_of(pos.piece_on(to))];
+}
+#endif
 
 // PieceToHistory is like ButterflyHistory but is addressed by a move's [piece][to]
 // PieceToHistoryは、ButterflyHistoryに似たものだが、指し手の[piece][to]で示される。
@@ -239,8 +230,7 @@ using ContinuationHistory = MultiArray<PieceToHistory, PIECE_NB, SQUARE_NB>;
 // PawnHistoryは、pawn structureと指し手の[piece][to]で示される。
 // ※　歩の陣形に対するhistory。
 
-using PawnHistory =
-  DynStats<AtomicStats<i16, 8192, PIECE_NB, SQUARE_NB>, PAWN_HISTORY_BASE_SIZE>;
+using PawnHistory = DynStats<AtomicStats<i16, 8192, PIECE_NB, SQUARE_NB>, PAWN_HISTORY_BASE_SIZE>;
 
 // Correction histories record differences between the static evaluation of
 // positions and their search score. It is used to improve the static evaluation
@@ -250,15 +240,11 @@ using PawnHistory =
 // Correction History(修正履歴)は、局面の静的評価と探索スコアとの差異を記録する。
 // これは、一部の探索ヒューリスティックで使用される静的評価を改善するために用いられる。
 
-enum CorrHistType {
-    PieceTo,       // By [piece][to] move
-    Continuation,  // Combined history of move pairs
-};
 /*
-	📓 UnifiedCorrectionHistoryが保持する補正履歴と、CorrHistTypeの分類
+	📓 UnifiedCorrectionHistoryが保持する補正履歴と、指し手に基づく補正履歴
 
 		Pawn         : 歩の陣形(先後の区別はする)に対するもの
-		Minor        : minor piece(小駒。先後の区別はする)に対するもの。将棋では、香、桂、銀、金とその成り駒。
+		Minor        : 先後それぞれの盤上の香、桂、銀、金、およびと・成香・成桂・成銀に対するもの。
 		NonPawn      : 歩以外の陣形(先後の区別はする)
 		PieceTo      : 移動させる駒と移動先に対するもの。
 		Continuation : 指し手のペアの組み合わせhistory。
@@ -268,45 +254,41 @@ enum CorrHistType {
 // 歩、小駒、先後それぞれの歩以外の駒に対する補正。
 template<typename T, int D>
 struct CorrectionBundle {
+#if STOCKFISH
+    StatsEntry<T, D, true> pawn[2];  // Indexed by queen exists
+                                    // Queenの有無で添字を分ける。
+#else
+    // 将棋には、チェスのqueenのような強い駒がないので、これは、将棋では意味はない。
     StatsEntry<T, D, true> pawn;
+#endif
     StatsEntry<T, D, true> minor;
     StatsEntry<T, D, true> nonPawnWhite;
     StatsEntry<T, D, true> nonPawnBlack;
 
-	// メンバーにまとめて代入するoperator
-    void operator=(T val) {
+    // 各メンバーを同じ値で初期化する。
+    void fill(T val) {
+#if STOCKFISH
+        pawn[0]      = val;
+        pawn[1]      = val;
+#else
         pawn         = val;
+#endif
         minor        = val;
         nonPawnWhite = val;
         nonPawnBlack = val;
     }
 };
 
-namespace Detail {
-
-template<CorrHistType>
-struct CorrHistTypedef;
-
-template<>
-struct CorrHistTypedef<PieceTo> {
-    using type = Stats<i16, CORRECTION_HISTORY_LIMIT, PIECE_NB, SQUARE_NB>;
-};
-
-template<>
-struct CorrHistTypedef<Continuation> {
-    using type = MultiArray<CorrHistTypedef<PieceTo>::type, PIECE_NB, SQUARE_NB>;
-};
-
-
-}
-
 using UnifiedCorrectionHistory =
-  DynStats<MultiArray<CorrectionBundle<i16, CORRECTION_HISTORY_LIMIT>, COLOR_NB>,
-           CORRHIST_BASE_SIZE>;
+  DynStats<CorrectionBundle<i16, CORRECTION_HISTORY_LIMIT>, CORRHIST_BASE_SIZE>;
 
+// PieceToCorrectionHistory is addressed by a move's [piece][to]
+// 移動後の駒と移動先による補正。
+using PieceToCorrectionHistory = Stats<i16, CORRECTION_HISTORY_LIMIT, PIECE_NB, SQUARE_NB>;
 
-template<CorrHistType T>
-using CorrectionHistory = typename Detail::CorrHistTypedef<T>::type;
+// ContinuationCorrectionHistory is the combined correction history of a given pair of moves
+// 指し手の組み合わせによる補正。
+using ContinuationCorrectionHistory = MultiArray<PieceToCorrectionHistory, PIECE_NB, SQUARE_NB>;
 
 using TTMoveHistory = StatsEntry<i16, 8192>;
 
@@ -342,13 +324,16 @@ struct SharedHistories {
 
     usize get_size() const { return sizeMinus1 + 1; }
 
+    // 通常の歩履歴はキーの手番bitを除いて歩の配置を参照する。
+    // 指し手の駒は別の添字で先後を区別する。
     auto& pawn_entry(const Position& pos) {
-        return pawnHistory[pos.pawn_key() & pawnHistSizeMinus1];
+        return pawnHistory[pos.pawn_key() >> 1 & pawnHistSizeMinus1];
     }
     const auto& pawn_entry(const Position& pos) const {
-        return pawnHistory[pos.pawn_key() & pawnHistSizeMinus1];
+        return pawnHistory[pos.pawn_key() >> 1 & pawnHistSizeMinus1];
     }
 
+    // 補正履歴はキーの手番bitを残し、同じ配置でも手番ごとに分ける。
     auto& pawn_correction_entry(const Position& pos) {
         return correctionHistory[pos.pawn_key() & sizeMinus1];
     }

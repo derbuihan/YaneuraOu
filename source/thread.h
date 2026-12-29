@@ -1,6 +1,13 @@
 ﻿#ifndef THREAD_H_INCLUDED
 #define THREAD_H_INCLUDED
 
+#include "config.h"
+
+#if !STOCKFISH
+namespace YaneuraOu { class ThreadPool; }
+#endif // !STOCKFISH
+
+#if defined(YANEURAOU_ENGINE)
 #include <atomic>
 #include <condition_variable>
 #include <functional>
@@ -11,16 +18,15 @@
 #include "memory.h"
 #include "misc.h"
 #include "numa.h"
-#include "position.h"
 #include "search.h"
 #include "thread_native.h"
 
 namespace YaneuraOu {
-
 class OptionsMap;
+class Position;
 #if STOCKFISH
 using Value = int;
-// これ参照していないので削除すべきだと思う。
+// Stockfish参照用の宣言。将棋版ではtypes.hのValueを使う。
 #endif
 
 // --------------------
@@ -39,38 +45,38 @@ using Value = int;
 // このオプションのプロセスをカプセル化します。
 
 class OptionalThreadToNumaNodeBinder {
-public:
-	OptionalThreadToNumaNodeBinder(NumaIndex n) :
-		numaConfig(nullptr),
-		numaId(n) {}
+   public:
+    OptionalThreadToNumaNodeBinder(NumaIndex n) :
+        numaConfig(nullptr),
+        numaId(n) {}
 
-	OptionalThreadToNumaNodeBinder(const NumaConfig& cfg, NumaIndex n) :
-		numaConfig(&cfg),
-		numaId(n) {}
+    OptionalThreadToNumaNodeBinder(const NumaConfig& cfg, NumaIndex n) :
+        numaConfig(&cfg),
+        numaId(n) {}
 
-	/*
-	 📝 OptionalThreadToNumaNodeBinder binder;
+    /*
+     📝 OptionalThreadToNumaNodeBinder binder(numaId);
          に対してbinder() とやるとこのoperatorが呼び出されて、
-	     NumaReplicatedAccessTokenがもらえる。
-	 
-	     そのあと (void) (network[numaAccessToken]); とやると
-	     (これは、Search::Worker::ensure_network_replicated()で行っている)
-	     適切なNUMAに割り当てられるようになっている。
-	 
-	     これは、LazyNumaReplicatedのoperator[]でensure_present()が呼び出されて
-	     NumaConfig.execute_on_numa_node()が呼び出されるからである。
-	*/
-	NumaReplicatedAccessToken operator()() const {
-		if (numaConfig != nullptr)
-			// このスレッドを適切なNUMAで実行できるようにOSレベルでbindする。
-			return numaConfig->bind_current_thread_to_numa_node(numaId);
-		else
-			return NumaReplicatedAccessToken(numaId);
-	}
+         NumaReplicatedAccessTokenがもらえる。
 
-private:
-	const NumaConfig* numaConfig;
-	NumaIndex         numaId;
+         そのあと (void) (network[numaAccessToken]); とやると、
+         必要に応じてそのNUMAノード用のnetworkが初期化される。
+         (やねうら王探索では、Search::Worker::ensure_network_replicated()で行う)
+
+         LazyNumaReplicatedSystemWideのoperator[]でensure_present()が呼び出され、
+         未作成ならNumaConfig::execute_on_numa_node()でノード上の共有領域を用意する。
+    */
+    NumaReplicatedAccessToken operator()() const {
+        if (numaConfig != nullptr)
+            // このスレッドを適切なNUMAで実行できるようにOSレベルでbindする。
+            return numaConfig->bind_current_thread_to_numa_node(numaId);
+        else
+            return NumaReplicatedAccessToken(numaId);
+    }
+
+   private:
+    const NumaConfig* numaConfig;
+    NumaIndex         numaId;
 };
 
 
@@ -88,7 +94,7 @@ private:
 // 構築後、ネイティブスレッドは idle_loop() で開始され、開始信号を待ちます。
 // 信号を受け取るとスレッドは検索を開始し、検索が終了すると再び idle_loop() に戻り、新しい信号を待ちます。
 // ⇨  探索時に用いる、それぞれのスレッド。これを探索用スレッド数だけ確保する。
-//    ただしメインスレッドはこのclassを継承してMainThreadにして使う。
+//    メインスレッドも同じThreadクラスを使い、スレッド番号0として扱う。
 
 class Thread {
 public:
@@ -97,19 +103,12 @@ public:
 	// threadIdx     : ThreadPoolで何番目のthreadであるか。この値は、idx(スレッドID)となる。
 	// numaThreadIdx : NUMA内で何番目のthreadであるか。
 	// numaTotal     : NUMA内は何個のthreadがあるか。
-	Thread(
-		Search::SharedState&,
-#if STOCKFISH
-		std::unique_ptr<Search::SearchManager>,
-#else
-		// 📌 やねうら王では、SearchManagerを渡す代わりに、Workerのfactoryを使ってWorkerを直接生成する。
-		Search::WorkerFactory          factory,
-#endif
-		usize                         /*threadIdx*/,
-		usize						  /*numaThreadIdx*/,
-		usize						  /*numaTotal*/,
-		OptionalThreadToNumaNodeBinder /*binder*/
-	);
+    Thread(Search::SharedState&,
+           std::unique_ptr<Search::SearchManager>,
+           usize,
+           usize,
+           usize,
+           OptionalThreadToNumaNodeBinder);
 	virtual ~Thread();
 
 	// スレッド起動後、この関数が呼び出される。
@@ -124,7 +123,7 @@ public:
 	void start_searching();
 
 	// このクラスが保持している探索で必要なテーブル(historyなど)をクリアする。
-	// 📝 "usinewgame"に対して呼び出される。
+	// ThreadPool::clear()から呼ばれ、Workerのスレッド上でclear()を実行する。
 	void clear_worker();
 
 	// jobを実行する。jobは引数fで渡す。
@@ -132,7 +131,7 @@ public:
 
 	// 評価関数パラメーターが、このthreadが属するNUMAにも配置されているかを確かめて、
 	// 配置されていなければ、評価関数パラメーターをコピーする。
-	void ensure_network_replicated();
+    void ensure_network_replicated();
 
 	// Thread has been slightly altered to allow running custom jobs, so
 	// this name is no longer correct. However, this class (and ThreadPool)
@@ -147,7 +146,7 @@ public:
 	// さらなる作業が必要なため、この関数のリネームはその作業が
 	// 実施される時まで保留されています。
 
-	// start_searching()で開始した探索の終了を待機する。
+	// 探索またはカスタムジョブが終了して、スレッドが待機状態になるのを待つ。
 	// 💡 searchingフラグがfalseになるのを待つ。
 
 	void   wait_for_search_finished();
@@ -157,12 +156,12 @@ public:
 	usize id() const { return idx; }
 
 	// 実行しているworker
-	LargePagePtr<Search::Worker> worker;
+    LargePagePtr<Search::Worker> worker;
 
 	// 実行しているjob
 	std::function<void()>           jobFunc;
 
-private:
+   private:
 	// exitフラグやsearchingフラグの状態を変更するときのmutex
 	std::mutex                mutex;
 
@@ -173,7 +172,7 @@ private:
     usize idx, idxInNuma, totalNuma;
 
 	// exit      : このフラグが立ったら終了する。
-	// searching : 探索中であるかを表すフラグ。プログラムを簡素化するため、事前にtrueにしてある。
+	// searching : 探索またはカスタムジョブが未完了であることを表す。起動時の同期待ちのため事前にtrueにしてある。
 	bool                      exit = false, searching = true;  // Set before starting std::thread
 															   // std::threadが始まる前にセットされる
 
@@ -218,7 +217,7 @@ public:
 	ThreadPool& operator=(ThreadPool&&) = delete;
 
 	// mainスレッドに思考を開始させる。
-	void   start_thinking(const OptionsMap&, Position&, StateListPtr&, Search::LimitsType);
+	void   start_thinking(const OptionsMap&, Position&, Search::LimitsType);
 
 	// 指定したthreadIdのthreadで、jobとしてfを実行する。
 	void   run_on_thread(usize threadId, std::function<void()> f);
@@ -235,46 +234,24 @@ public:
 
 	// requested_threadsの数になるように、スレッド数を変更する。
     // 💡 各ThreadのWorkerに対してclear()が1度以上呼び出されることは保証されている。
-    void set(const NumaConfig&            numaConfig,
-             Search::SharedState /*sharedState*/,
-#if STOCKFISH
+    void  set(const NumaConfig& numaConfig,
+              Search::SharedState,
               const Search::SearchManager::UpdateContext&);
-#else
-             const Search::UpdateContext&,
-			 // 🌈 やねうら王独自追加
-             usize                       requested_threads,
-             const Search::WorkerFactory& worker_factory);
-#endif
     /*
-	   💡 Stockfishでは、
-            Search::SharedState,
-            const Search::SearchManager::UpdateContext&
-         を渡しているが、やねうら王ではこれらを分離する。
+         通常探索はoptions["Threads"]に従ってWorkerを直接生成する。
 
-		 また、Stockfishでは、options["Threads"]から生成するスレッド数を決めているが、
-         やねうら王では、DL系でこのエンジンオプションからスレッド数をを決めたくないので
-         ここに柔軟性を持たせる。
-    
-       📝 スレッド数を変更するということは、スレッド数が足りなければ、スレッドを生成しなければならない。
-           スレッド(Thread class)は、その実行jobとしてWorker classの派生classを持っているので、
-           スレッド生成のためにはWorkerの生成を行う能力が必要である。そのため、ここでは、WorkerFactoryを渡している。
-    
-       ⚠ このmethodはEngine::resize_threads()からのみ呼び出される。
+       📝 set()は既存のスレッドを破棄してから、要求された数のスレッドを生成する。
     */
 
-#if STOCKFISH
 	Search::SearchManager* main_manager();
-#else
-	// 📝 やねうら王では、SearchManagerはEngine派生classが持つように変更した。
-#endif
 
 	// mainスレッドを取得する。これはthis[0]がそう。
     Thread* main_thread() const { return threads.front().get(); }
 
-	// 今回、goコマンド以降に探索したノード数
-    // →　これはPosition::do_move()を呼び出した回数。
-    // ※　dlshogiエンジンで、探索ノード数が知りたい場合は、
-    // 　dlshogi::nodes_visited()を呼び出すこと。
+	// 今回、goコマンド以降に各Workerが数えた探索ノード数の合計。
+    // 通常探索ではSearch::Worker::do_move()で加算する。
+    // Position::do_move()の全呼び出しを数えるわけではない。
+    // ふかうら王は別の汎用プールを使い、そのnodes_searched()がプレイアウト数を返す。
     u64 nodes_searched() const;
 
 #if STOCKFISH
@@ -283,16 +260,14 @@ public:
 
 #endif
 
-#if STOCKFISH || defined(YANEURAOU_ENGINE)
     Thread* get_best_thread() const;
-#endif
 
 	// メイン以外のすべてのスレッドのstart_searching()を呼び出す。(並列探索の開始)
     // 💡 このmethodはmainスレッドで呼び出す。
     void start_searching();
 
-	// 探索の終了(すべてのスレッドの終了)を待つ
-    // start_searching()で開始したすべてのスレッドの終了を待つ。
+	// start_searching()で開始したメイン以外のスレッドの探索終了を待つ。
+    // メインスレッドの終了待ちにはThread::wait_for_search_finished()を使う。
     void wait_for_search_finished() const;
 
 
@@ -303,23 +278,11 @@ public:
     usize numa_nodes() const;
 
 	// 評価関数パラメーターがいま実行しているNUMAに配置されているようにする。
-	void ensure_network_replicated();
+    void ensure_network_replicated();
 
 	// stop          : 探索の停止フラグ
 	// increaseDepth : aspiration searchでdepthが増えていっているかのフラグ
-	//                 🤔 このフラグはSearchManagerに移動
-
-	std::atomic_bool stop
-#if STOCKFISH
-		, increaseDepth
-#endif
-		;
-
-#if !STOCKFISH
-    // Threadの所有権はThreadPoolが管理し、外部にはThreadへの参照だけを返す。
-    Thread&       at(usize index) { return *threads.at(index); }
-    const Thread& at(usize index) const { return *threads.at(index); }
-#endif
+    std::atomic_bool stop, increaseDepth;
 
     // 読み取り専用の走査にはcbegin()/cend()を使う。
     auto cbegin() const noexcept { return threads.cbegin(); }
@@ -329,27 +292,26 @@ public:
     auto size() const noexcept { return threads.size(); }
     auto empty() const noexcept { return threads.empty(); }
 
-private:
-	// 現局面までのStateInfoのlist
-	StateListPtr                         setupStates;
+   private:
 
     // 抱えているすべてのThread。生成・破棄はThreadPool内で行う。
     std::vector<std::unique_ptr<Thread>> threads;
 
 	// 各threadに対応するNUMAのindex
-	std::vector<NumaIndex>               boundThreadToNumaNode;
+    std::vector<NumaIndex>               boundThreadToNumaNode;
 
-	// Threadクラスの特定のメンバー変数を足し合わせたものを返す。
+	// 各Threadが持つWorkerの指定されたメンバー変数を足し合わせて返す。
 	// 💡 nodesの集計に用いる。
-	u64 accumulate(RelaxedAtomic<u64> Search::Worker::* member) const {
-
-		u64 sum = 0;
-		for (auto&& th : threads)
-			sum += (th->worker.get()->*member).load(std::memory_order_relaxed);
-		return sum;
-	}
+    u64 accumulate(RelaxedAtomic<u64> Search::Worker::* member) const {
+        u64 sum = 0;
+        for (auto&& th : threads)
+            sum += (th->worker.get()->*member).load(std::memory_order_relaxed);
+        return sum;
+    }
 };
 
 } // namespace YaneuraOu
+
+#endif // defined(YANEURAOU_ENGINE)
 
 #endif // #ifndef THREAD_H_INCLUDED

@@ -10,14 +10,17 @@
 #include <limits>
 #include <system_error>
 #include <numeric>      // std::accumulate()
+#include <sstream>
 
 #include "book.h"
 #include "apery_book.h"
 #include "../position.h"
 #include "../misc.h"
 #include "../extra/tools.h"
+#include "../extra/sfen_packer.h"
 #include "../search.h"
 #include "../thread.h"
+#include "../testcmd/unit_test.h"
 #include "../usi.h"
 #include "../movegen.h"
 
@@ -64,8 +67,8 @@ namespace Book
 		sorted = false; // sort関係が崩れたのでフラグをfalseに戻しておく。
 	}
 
-	// ある指し手と同じBookMoveのエントリーを探して、あればそのiteratorを返す。
-	// thread safeにするためにコピーして返す。
+	// ある指し手と同じBookMoveのエントリーを探し、あればそのコピーを返す。
+	// 見つからなければ空のshared_ptrを返す。
 	std::shared_ptr<BookMove> BookMoves::find_move(const Move16 m16) const
 	{
 		std::lock_guard<std::recursive_mutex> lock(const_cast<BookMoves*>(this)->mutex_);
@@ -102,11 +105,7 @@ namespace Book
 		int depth = 0;
 		u64 move_count = 1;
 
-		//istringstream is(line);
-		// value以降は、元データに欠落してるかもですよ。
-		//is >> bestMove >> nextMove >> value >> depth >> num;
-
-		// → istringstream、げろげろ遅いので、自前でparseする。
+		// istringstreamより高速なLineScannerで解析する。value以降は省略可能。
 
 		Parser::LineScanner scanner(line);
 		move_str   = scanner.get_text();
@@ -204,7 +203,6 @@ namespace Book
 	//			MemoryBook
 	// ----------------------------------
 
-	static std::unique_ptr<AperyBook> apery_book;
 	static const constexpr char* kAperyBookName = "book.bin";
 	static constexpr std::array<char, 16> YbbMagic = {
 		'Y', 'A', 'N', 'E', '-', 'B', 'I', 'N',
@@ -545,6 +543,7 @@ namespace Book
 
 		// 別のファイルを開こうとしているので前回メモリに丸読みした定跡をクリアしておかないといけない。
 		book_body.clear();
+		apery_book.reset();
 		this->on_the_fly = false;
 		this->ybb_book = false;
 		this->ybb_memory_book = false;
@@ -573,10 +572,8 @@ namespace Book
 		}
 
 		if (pure_filename == kAperyBookName) {
-			// Apery定跡データベースを読み込む
-			//	apery_book = std::make_unique<AperyBook>(kAperyBookName);
-			// これ、C++14の機能。C++11用に以下のように書き直す。
-			apery_book = std::unique_ptr<AperyBook>(new AperyBook(filename));
+			// Apery定跡データベースをこのMemoryBookに読み込む。
+			apery_book = std::make_unique<AperyBook>(filename);
 		}
 		else {
 			actual_filename = resolve_book_filename_with_ybb_fallback(filename);
@@ -693,14 +690,6 @@ namespace Book
 
 			std::string sfen;
 
-			// 手数違いの重複エントリーは、手数の一番若いほうだけをMemoryBook::write_book()で書き出すようにしたので、
-			// 以下のコードは不要(のはず)
-#if 0
-			// 一つ前のsfen文字列と、同一sfenエントリー内の手数の最小値
-			string last_sfen;
-			int last_sfen_ply = 0;
-			bool ignore_book_ply = options["IgnoreBookPly"];
-#endif
 
 			// 定跡に登録されている手数を無視するのか？
 			// (これがtrueならばsfenから手数を除去しておく)
@@ -731,30 +720,11 @@ namespace Book
 					if (ignoreBookPly)
 						StringExtension::trim_number_inplace(sfen); // 末尾の数字除去
 
-#if 0
-					if (ignore_book_ply)
-					{
-						int ply = StringExtension::to_int(StringExtension::mid(line, sfen.length() + 5), 0);
-
-						// options["IgnoreBookPly"] == trueのときに手数違いの重複エントリーがある場合がある。
-						// すでに見つけたentryなら、このentryに対して一切の操作を行わない。
-						// 若い手数のほうの局面情報を優先すべき。
-						// ※　定跡DBはsfen文字列順にソートされているので、手数違いのエントリーは連続していると仮定できる。
-
-						if (last_sfen != sfen)
-							last_sfen_ply = int_max;
-						else if (last_sfen_ply < ply)
-							sfen = "";
-
-						last_sfen_ply = std::min(last_sfen_ply,ply); // 同一sfenエントリーのなかでの最小値にする
-						last_sfen = sfen;
-					}
-#endif
 
 					continue;
 				}
 
-				// options["IgnoreBookPly"]==true絡みでskipするエントリーであるかの判定
+				// 局面行がまだ読み込まれていなければ指し手行を無視する。
 				if (sfen.size() == 0)
 					continue;
 
@@ -842,8 +812,8 @@ namespace Book
 			// std::vectorにしてあるのでit.firstを書き換えてもitは無効にならないはず。
 			for (auto& it : vectored_book)
 			{
-				StateInfo si;
-				pos.set(it.first, &si);
+
+				pos.set(it.first);
 				auto sfen = pos.sfen();
 				it.first = sfen;
 
@@ -1167,34 +1137,12 @@ namespace Book
 
 			// Apery定跡データベースを用いて指し手を選択する
 			const auto& entries = apery_book->get_entries(pos);
-			int64_t sum_count = 0;
-			for (const auto& entry : entries) {
-				sum_count += entry.count;
-			}
-
-			// 定跡ファイルによっては、採用率がすべて0ということがありうる。
-			// cf. https://github.com/yaneurao/YaneuraOu/issues/65
-			// この場合、sum_count == 0になるので、採用率を当確率だとみなして、1.0 / entries.size() にしておく。
 
 			for (const auto& entry : entries) {
 
 				Move16 theMove16 = convert_move_from_apery(entry.fromToPro);
+				// Apery定跡には予想手がない。必要なら指し手選択時に次局面の定跡から補う。
 				Move16 thePonder = Move16::none();
-#if 0
-				// Aperyの定跡、ponderの指し手が書かれていない。合法手であるなら、1手進めて、その局面の定跡をprobe()して取得する。
-				// →　呼び出し元で定跡PVの構築のためにこれに該当する処理は行われるから、ここでやらなくてよさそう。
-				Move   theMove   = pos.to_move(theMove16);
-				if (pos.pseudo_legal_s<true>(theMove) && pos.legal(theMove))
-				{
-					StateInfo si;
-					Position* thePos = const_cast<Position*>(&pos);
-					thePos->do_move(theMove,si);
-					const auto& entries2 = apery_book->get_entries(pos);
-					if (entries2.size())
-						thePonder = convert_move_from_apery(entries2[0].fromToPro); // 1つ目の指し手にしておく。
-					thePos->undo_move(theMove);
-				}
-#endif
 				BookMove book_pos(theMove16 , thePonder , entry.score, 256, entry.count);
 				pml_entry->insert(book_pos,true);
 			}
@@ -1487,8 +1435,8 @@ namespace Book
 
         if (pos.pseudo_legal_s<true>(m) && pos.legal(m))
         {
-            StateInfo si;
-            pos.do_move(m, si);
+
+            pos.do_move(m);
 
             result = m16.to_usi_string();
             // 残り出力するPV長さをデクリメントしておく。
@@ -1508,7 +1456,8 @@ namespace Book
                 // さらに指し手を進める
                 Move16 bestMove16, ponderMove16;
                 Value  value;
-                if (probe_impl(pos, false, updates, bestMove16, ponderMove16, value,
+                int    depth;
+                if (probe_impl(pos, false, updates, bestMove16, ponderMove16, value, depth,
                                 true /* 強制的にhitさせる */))
                 {
                     // hitした
@@ -1549,7 +1498,7 @@ namespace Book
     }
 
 	// probe()の下請け
-	bool BookMoveSelector::probe_impl(Position& rootPos, bool isRoot, const Search::UpdateContext& updates , Move16& bestMove , Move16& ponderMove , Value& value, bool forceHit)
+	bool BookMoveSelector::probe_impl(Position& rootPos, bool isRoot, const Search::UpdateContext& updates , Move16& bestMove , Move16& ponderMove , Value& value, int& depth, bool forceHit)
 	{
 		if (!forceHit)
 		{
@@ -1604,15 +1553,7 @@ namespace Book
 					//
 					// "position"コマンドでも千日手局面は弾かないし、この仕様は仕方ない意味はある。
 				}
-#if 0
-				else {
-					// GenerateAllLegalMovesがfalseの時は歩の不成での移動は非合法手扱いで、この時点で除去してこのあとの抽選を行う。
-					// 不成の指し手が選択されて、このあとrootMovesに登録されていないので定跡にhitしなかった扱いになってしまうのはもったいない。
-					legal &= rootPos.pseudo_legal(move);
-				}
-				// 🤔 このためにoptions["GenerateAllLegalMoves"]の設定値を渡すの面倒だし、
-				//     定跡でhitしたら成らずの指し手も指していいのでは？
-#endif
+                // 定跡手はGenerateAllLegalMovesにかかわらず不成も含めて検査する。
 
 				// 非合法手の排除
 				return !legal;
@@ -1657,7 +1598,7 @@ namespace Book
                 YaneuraOu::Search::InfoFull info;
 
                 info.multiPV   = i + 1;
-                info.score     = Score::from_internal_value(it.value);
+                info.score     = Score::from_cp(it.value);
                 info.depth     = it.depth;
                 std::string pv = pv_builder(rootPos, updates, it.move, pv_moves) + prob_str;
                 info.pv        = pv;
@@ -1807,6 +1748,7 @@ namespace Book
 			bestMove   = bestBookMove.move;
 			ponderMove = bestBookMove.ponder;
 			value      = Value(bestBookMove.value);
+            depth      = bestBookMove.depth;
 
 			// ponderが登録されていなければ、bestMoveで一手進めてそこの局面のbestを拾ってくる。
 			if (!ponderMove.is_ok())
@@ -1814,8 +1756,8 @@ namespace Book
 				Move best = rootPos.to_move(bestMove);
 				if (rootPos.pseudo_legal_s<true>(best) && rootPos.legal(best))
 				{
-					StateInfo si;
-					rootPos.do_move(best,si);
+
+					rootPos.do_move(best);
 
 					auto it = find_in_books(rootPos);
 					if (it != nullptr && it->size())
@@ -1844,7 +1786,8 @@ namespace Book
 
 		Move16 bestMove16, ponderMove16;
 		Value value;
-		if (probe_impl(pos, true, updates, bestMove16, ponderMove16, value))
+        int   depth;
+		if (probe_impl(pos, true, updates, bestMove16, ponderMove16, value, depth))
 		{
             Move bestMove = pos.to_move(bestMove16);
 
@@ -1852,13 +1795,14 @@ namespace Book
             // なので、ここではそのチェックは行わない。
 
             result.bestmove   = bestMove;
-            result.bestscore  = Score::from_internal_value(value);
+            result.bestscore  = Score::from_cp(value);
+            result.depth      = depth;
 
 			// ponderMoveが合法手であることも保証する。
-            StateInfo si;
-            pos.do_move(bestMove, si);
+
+            pos.do_move(bestMove);
             Move ponderMove = pos.to_move(ponderMove16);
-            if (pos.pseudo_legal_s<true>(ponderMove) && pos.legal(ponderMove))
+            if (ponderMove.is_ok() && pos.pseudo_legal_s<true>(ponderMove) && pos.legal(ponderMove))
                 result.pondermove = ponderMove;
             pos.undo_move(bestMove);
         }
@@ -1868,39 +1812,16 @@ namespace Book
 
 
 	// 定跡部のUnitTest
-	void UnitTest(Test::UnitTester& tester, IEngine& engine)
+	void UnitTest(Test::UnitTester& tester, IEngine&)
 	{
-		// 少し書こうとしたが、ファイルから読み込むテストでないと大したテストにならないので考え中。
-#if 0
-		auto s1 = tester.section("Book");
-
-		// Search::Limitsのalias
-		auto& limits = Search::Limits;
-
-		Position pos;
-		StateInfo si;
-
-		// 平手初期化
-		auto hirate_init = [&] { pos.set_hirate(&si); };
-
-		{
-			// Bookのprobeのテスト
-			auto s2 = tester.section("probe");
-			MemoryBook book;
-
-			limits.generate_all_legal_moves = true;
-
-			tester.test("pawn's unpromoted move", true);
-		}
-#endif
 
 		// BookToolsのテスト
 		auto s1 = tester.section("BookTools");
 
 		Position pos;
 		std::string root_sfen = "startpos moves 7g7f 3c3d 6g6f 8b3b 8h7g 5a6b 2h8h 6b7b 8g8f 3d3e 8f8e 3e3f 3i2h 3f3g+ 2h3g 3a4b 4i3h P*3f 3g2h 4b3c 6i5h 3c4d 7i6h 1c1d P*3g 7a8b";
-		std::deque<StateInfo> si;
-		BookTools::feed_position_string(pos, root_sfen, si, [](Position&,Move){});
+
+		BookTools::feed_position_string(pos, root_sfen, [](Position&,Move){});
 
 		std::string moves1 = "1g1f 2g2f 3g3f 4g4f 5g5f 6f6e 7f7e 8e8d 9g9f 1i1h 9i9h 2h3i 6h6g 6h7i 7g8f 7g9e 8h7h 8h8f 8h8g 8h9h 3h3i 3h4h 5h4h 5h6g 5i4h 5i4i 5i6i";
 		std::string moves2 = std::string();
@@ -1926,7 +1847,7 @@ namespace BookTools
 	// "sfen xxx moves yyy ..."
 	// また、局面を1つ進めるごとにposition_callback関数が呼び出される。
 	// 辿った局面すべてに対して何かを行いたい場合は、これを利用すると良い。
-	void feed_position_string(Position& pos, const std::string& root_sfen, std::deque<StateInfo>& si,
+	void feed_position_string(Position& pos, const std::string& root_sfen,
 		const std::function<void(Position&,Move)>& position_callback)
 	{
 		// issから次のtokenを取得する
@@ -1965,8 +1886,6 @@ namespace BookTools
 			return sfen.str();
 		};
 
-		si.clear();
-		si.emplace_back(StateInfo()); // このあとPosition::set()かset_hirate()を呼び出すので一つは必要。
 
 		Parser::LineScanner iss(root_sfen);
 		std::string token;
@@ -1976,19 +1895,19 @@ namespace BookTools
 			{
 				// 駒落ちなどではsfen xxx movesとなるのでこれをfeedしなければならない。
 				auto sfen = feed_sfen(iss);
-				pos.set(sfen, &si.back());
+				pos.set(sfen);
 			}
 			else if (token == "startpos")
 			{
 				// 平手初期化
-				pos.set_hirate(&si.back());
+				pos.set_hirate();
 			}
 		} while (token == "startpos" || token == "sfen" || token == "moves"/* movesは無視してループを回る*/ );
 
 		// moves以降は1手ずつ進める
 		while (token != "")
 		{
-			// 非合法手ならUSI::to_moveはMOVE_NONEを返すはず…。
+			// 非合法手ならUSIEngine::to_move()はMove::none()を返す。
 			Move move = USIEngine::to_move(pos, token);
 			if (move == Move::none())
 				break;
@@ -2000,8 +1919,7 @@ namespace BookTools
 			// callbackを呼び出してやる。
 			position_callback(pos, move);
 
-			si.emplace_back(StateInfo());
-			pos.do_move(move, si.back());
+			pos.do_move(move);
 
 			token = feed_next(iss);
 		}
@@ -2039,14 +1957,14 @@ namespace BookTools
 	std::vector<std::string> get_next_sfens(std::string root_sfen)
 	{
 		Position pos;
-		std::deque<StateInfo> si;
-		feed_position_string(pos, root_sfen, si);
-		StateInfo si2;
+
+		feed_position_string(pos, root_sfen);
+
 		std::vector<std::string> sfens;
 
 		for (auto m : MoveList<LEGAL_ALL>(pos))
 		{
-			pos.do_move(m, si2);
+			pos.do_move(m);
 			sfens.emplace_back("sfen " + pos.sfen());
 			pos.undo_move(m);
 		}

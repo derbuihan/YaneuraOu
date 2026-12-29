@@ -7,12 +7,10 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
-#include <iomanip>
 #include <iostream>
 #include <memory>
 #include <new>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -87,9 +85,10 @@ namespace YaneuraOu {
 // 現時点ではそこまで重要ではない。
 // パスが4095バイトを超える場合、パスの何バイト分からハッシュが計算されるかは未規定。
 // 空文字列のハッシュになる場合もある。
+// 関数名にHashとあるが、ここではパス文字列を返し、呼び出し側でhash_string()を適用する。
 
 inline std::string getExecutablePathHash() {
-    char        executable_path[4096] = {0};
+    char  executable_path[4096] = {0};
     usize path_length           = 0;
 
 #if defined(_WIN32)
@@ -113,7 +112,7 @@ inline std::string getExecutablePathHash() {
 
 #elif defined(__FreeBSD__)
     usize size   = sizeof(executable_path);
-    int    mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1};
+    int   mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1};
     if (sysctl(mib, 4, executable_path, &size, NULL, 0) == 0)
     {
         path_length = std::strlen(executable_path);
@@ -167,9 +166,9 @@ inline std::string GetLastErrorAsString(DWORD error) {
     // Win32 APIに、メッセージIDに対応する文字列を取得するよう要求する。
     // メッセージの長さがまだ分からないため、渡す引数でWin32側にバッファの確保も依頼する。
     usize size = FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM
-                                   | FORMAT_MESSAGE_IGNORE_INSERTS,
-                                 NULL, errorMessageID, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-                                 (LPSTR) &messageBuffer, 0, NULL);
+                                  | FORMAT_MESSAGE_IGNORE_INSERTS,
+                                NULL, errorMessageID, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+                                (LPSTR) &messageBuffer, 0, NULL);
 
     //Copy the error message into a std::string.
     // エラーメッセージをstd::stringにコピーする。
@@ -189,7 +188,6 @@ class SharedMemoryBackend {
    public:
     enum class Status {
         Success,
-        LargePageAllocationError,
         FileMappingError,
         MapViewError,
         MutexCreateError,
@@ -216,8 +214,6 @@ class SharedMemoryBackend {
         {
         case Status::Success :
             return std::nullopt;
-        case Status::LargePageAllocationError :
-            return "Failed to allocate large page memory";
         case Status::FileMappingError :
             return "Failed to create file mapping: " + last_error_message;
         case Status::MapViewError :
@@ -339,7 +335,11 @@ class SharedMemoryBackend {
         }
 
         DWORD wait_result = WaitForSingleObject(hMutex, INFINITE);
-        if (wait_result != WAIT_OBJECT_0)
+        // WAIT_ABANDONED also grants ownership. In that case the initialization
+        // flag below determines whether the previous owner completed its work.
+        // WAIT_ABANDONEDでも所有権は取得される。その場合、前の所有者が初期化を
+        // 完了したかどうかは、以下の初期化済みフラグで判断する。
+        if (wait_result != WAIT_OBJECT_0 && wait_result != WAIT_ABANDONED)
         {
             const DWORD err    = GetLastError();
             last_error_message = GetLastErrorAsString(err);
@@ -538,16 +538,11 @@ struct SystemWideSharedConstant {
         std::string shm_name = buf;
 
 #if defined(USE_UNIX_SHM)
-        // POSIX shared memory names must start with a slash
-        // POSIX共有メモリの名前はスラッシュで始める必要がある。
+        // POSIX shared memory names must start with a slash, hash ensures it is short enough everywhere.
+        // POSIX共有メモリ名はスラッシュで始める必要があり、ハッシュ化で各環境の長さ制限にも収める。
         shm_name = "/sf_" + createHashString(shm_name);
 
-        // hash name and make sure it is not longer than SF_MAX_SEM_NAME_LEN
-        // 名前をハッシュ化し、その長さがSF_MAX_SEM_NAME_LENを超えないようにする。
-        if (shm_name.size() > SF_MAX_SEM_NAME_LEN)
-        {
-            shm_name = shm_name.substr(0, SF_MAX_SEM_NAME_LEN - 1);
-        }
+        assert(shm_name.size() <= NAME_MAX);
 #endif
 
         SharedMemoryBackend<T> shm_backend(shm_name, value);
@@ -580,49 +575,33 @@ struct SystemWideSharedConstant {
     bool operator!=(std::nullptr_t) const noexcept { return get_ptr() != nullptr; }
 
     SystemWideSharedConstantAllocationStatus get_status() const {
-        return std::visit(
-          [](const auto& end) -> SystemWideSharedConstantAllocationStatus {
-              if constexpr (std::is_same_v<std::decay_t<decltype(end)>, std::monostate>)
-              {
-                  return SystemWideSharedConstantAllocationStatus::NoAllocation;
-              }
-              else
-              {
-                  return end.get_status();
-              }
-          },
-          backend);
+        return visit_backend([](const auto& end) { return end.get_status(); },
+                             []() -> SystemWideSharedConstantAllocationStatus {
+                                 return SystemWideSharedConstantAllocationStatus::NoAllocation;
+                             });
     }
 
     std::optional<std::string> get_error_message() const {
+        return visit_backend([](const auto& end) { return end.get_error_message(); },
+                             []() -> std::optional<std::string> { return std::nullopt; });
+    }
+
+   private:
+    template<typename F, typename G>
+    auto visit_backend(F&& f, G&& g) const {
         return std::visit(
-          [](const auto& end) -> std::optional<std::string> {
+          [&](const auto& end) {
               if constexpr (std::is_same_v<std::decay_t<decltype(end)>, std::monostate>)
-              {
-                  return std::nullopt;
-              }
+                  return g();
               else
-              {
-                  return end.get_error_message();
-              }
+                  return f(end);
           },
           backend);
     }
 
-   private:
-    auto get_ptr() const {
-        return std::visit(
-          [](const auto& end) -> void* {
-              if constexpr (std::is_same_v<std::decay_t<decltype(end)>, std::monostate>)
-              {
-                  return nullptr;
-              }
-              else
-              {
-                  return end.get();
-              }
-          },
-          backend);
+    void* get_ptr() const {
+        return visit_backend([](const auto& end) { return end.get(); },
+                             []() -> void* { return nullptr; });
     }
 
     std::variant<std::monostate, SharedMemoryBackend<T>, SharedMemoryBackendFallback<T>> backend;

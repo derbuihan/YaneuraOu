@@ -9,7 +9,6 @@
 
 #include "../../position.h"
 #include "../../usi.h"
-#include "../../thread.h"
 #include "../../movegen.h" // MAX_MOVES
 
 #include "../../eval/deep/nn.h"
@@ -88,9 +87,16 @@ void SearchOptions::add_options(OptionsMap& options) {
           return std::nullopt;
       }));
 
+#if defined(TENSOR_RT)
+    options.add("DNN_CudaGraph", Option(false, [&](const Option& o) {
+        use_cuda_graph = o;
+        return std::nullopt;
+    }));
+#endif
+
 #if defined(ENABLE_NN_CACHE)
 	options.add(  //
-	  "DNN_Cache_Size", Option(100000, 0, 10000000, [&](const Option& o) {
+	  "DNN_Cache_Size", Option(default_dnn_cache_size, 0, 10000000, [&](const Option& o) {
 		  dnn_cache_size = size_t(int(o));
 		  SetDnnCacheSize(dnn_cache_size);
 		  return std::nullopt;
@@ -159,10 +165,13 @@ void SearchOptions::add_options(OptionsMap& options) {
     // cf. https://tadaoyamaoka.hatenablog.com/entry/2021/04/05/215431
 
     options.add(  //
-      "Softmax_Temperature", Option(174, 1, 10000, [&](const Option& o) {
-          Eval::dlshogi::set_softmax_temperature(o / 100.0f);
+      "Softmax_Temperature", Option(softmax_temperature, 1, 10000, [&](const Option& o) {
+          softmax_temperature = int(o);
+          Eval::dlshogi::set_softmax_temperature(softmax_temperature / 100.0f);
           return std::nullopt;
       }));
+    // Registering an option does not invoke its callback; apply the advertised default.
+    Eval::dlshogi::set_softmax_temperature(softmax_temperature / 100.0f);
 
 #if DLSHOGI
     //(*this)["Const_Playout"]               = USIOption(0, 0, int_max);
@@ -179,6 +188,11 @@ void SearchOptions::add_options(OptionsMap& options) {
           leaf_dfpn_nodes_limit = NodeCountType(o);
           return std::nullopt;
       }));
+
+    options.add("LeafDfpnUseGPS", Option(false, [&](const Option& o) {
+        leaf_dfpn_use_gps = o;
+        return std::nullopt;
+    }));
 
     // PV lineの即詰みを調べるスレッドの数と1局面当たりの最大探索ノード数。
     options.add("PV_Mate_Search_Threads", Option(1, 0, 256));

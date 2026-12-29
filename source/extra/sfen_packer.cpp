@@ -1,14 +1,13 @@
-﻿#include "../config.h"
-#include "tools.h"
+﻿#include "sfen_packer.h"
 
-#include "../misc.h"
+#include "../config.h"
+
+#include <cstring>  // std::memcpy(), std::memset()
+#include <cstdlib>
+
+#include "../evaluate.h"
 #include "../position.h"
 
-#include <sstream>
-#include <fstream>
-#include <cstring>	// std::memset()
-
-using namespace std;
 namespace YaneuraOu {
 
 // -----------------------------------
@@ -21,7 +20,7 @@ struct BitStream
 {
 	// データを格納するメモリを事前にセットする。
 	// そのメモリは0クリアされているものとする。
-	void  set_data(u8* data_) { data = data_; reset(); }
+	void  set_data(u8* data_, int limit_ = 258) { data = data_; limit = limit_; reset(); }
 
 	// set_data()で渡されたポインタの取得。
 	u8* get_data() const { return data; }
@@ -30,12 +29,15 @@ struct BitStream
 	int get_cursor() const { return bit_cursor; }
 
 	// カーソルのリセット
-	void reset() { bit_cursor = 0; }
+	void reset() { bit_cursor = 0; failed = false; }
+	bool error() const { return failed; }
+	void invalidate() { failed = true; }
 
 	// ストリームに1bit書き出す。
 	// bは非0なら1を書き出す。0なら0を書き出す。
 	FORCE_INLINE void write_one_bit(int b)
 	{
+	if (bit_cursor >= limit) { failed = true; return; }
 	if (b)
 		data[bit_cursor / 8] |= 1 << (bit_cursor & 7);
 
@@ -45,6 +47,7 @@ struct BitStream
 	// ストリームから1ビット取り出す。
 	FORCE_INLINE int read_one_bit()
 	{
+	if (bit_cursor >= limit) { failed = true; return 0; }
 	int b = (data[bit_cursor / 8] >> (bit_cursor & 7)) & 1;
 	++bit_cursor;
 
@@ -73,6 +76,8 @@ struct BitStream
 private:
 	// 次に読み書きすべきbit位置。
 	int bit_cursor;
+	int limit;
+	bool failed;
 
 	// データの実体
 	u8* data;
@@ -122,7 +127,7 @@ private:
 // 
 // よって、結局、全体のbit数に変化はない。
 //
-// ゆえに、この表現において、どんな局面でもこのbit数で表現できる。
+// 玉が2枚の局面では、この表現により全体を256bitで表現できる。
 // 
 // 手駒に成りフラグは不要だが、これも含めておくと盤上の駒のbit数-1になるので
 // 全体のbit数が固定化できるのでこれも含めておくことにする。
@@ -137,8 +142,8 @@ private:
 //  https://github.com/TadaoYamaoka/cshogi/commit/ddcaff984fe5734cc97d3528f22ab5d9a69a2f15
 // つまり、成りフラグ = 1となっている場合、それは手駒ではなく駒箱を意味するものとする。
 //
-// 詰将棋盤面で、片方の玉の場合、玉の位置をSQ_NB(81)を設定するものとする。
-// ⇨　ただ、そのような盤面には評価関数が対応してないかも知れないが…。
+// 玉が0枚または1枚の局面では余分な空升を表すbitが必要になる。
+// 32 bytesに格納する際の玉なし表現は、下のSfenPackerの仕様を参照。
 //
 
 struct HuffmanedPiece
@@ -181,6 +186,74 @@ HuffmanedPiece huffman_table_piecebox[] =
 //
 struct SfenPacker
 {
+	// PackedSfen は 32 bytes、bit は各 byte の下位から先に並ぶ。
+	// 双玉は従来どおり [手番1][先手玉7][後手玉7][盤・手駒・駒箱241]。
+	// 玉のない盤面では、盤面の空升が玉1枚につき1bit増える。
+	// 玉1枚: 手番bitはそのまま。不在側の玉欄を 81+盤面列の先頭bit とする。
+	// 玉0枚: 手番bitはそのまま。先手玉欄を 81+盤面列の先頭bit、
+	//        後手玉欄を 81+盤面列の次のbit とする。
+	// いずれも bit 15..255 は、取り出したbitに続く盤・手駒・駒箱241bit。
+	// 玉欄が両方とも 0..80 なら旧形式と完全に同一。玉なしの旧データは
+	// 既に最大2bit失われており、この新形式との判別・復元はできない。
+	// 玉位置 83..127、同じ升の双玉は不正。新形式を扱う外部実装にも
+	// この規則が必要であり、旧実装との片玉・無玉の互換性はない。
+	u8 expanded[33]{};
+	int bit_limit = 256;
+	static int bit(const u8* p, int n) { return (p[n / 8] >> (n % 8)) & 1; }
+	static void set_bit(u8* p, int n, int value) {
+		const u8 mask = u8(1u << (n % 8));
+		p[n / 8] = u8((p[n / 8] & ~mask) | (value ? mask : 0));
+	}
+	static int king_field(const u8* p, int offset) {
+		int value = 0;
+		for (int i = 0; i < 7; ++i) value |= bit(p, offset + i) << i;
+		return value;
+	}
+	static void set_king_field(u8* p, int offset, int value) {
+		for (int i = 0; i < 7; ++i) set_bit(p, offset + i, (value >> i) & 1);
+	}
+	void start_pack() {
+		std::memset(expanded, 0, sizeof(expanded));
+		stream.set_data(expanded, 258);
+	}
+	void finish_pack() {
+		const int k0 = king_field(expanded, 1), k1 = king_field(expanded, 8);
+		const int missing = (k0 == SQ_NB) + (k1 == SQ_NB);
+		// 無効な局面を黙って壊れた32バイトにしてはいけない。
+		if (stream.error() || k0 > SQ_NB || k1 > SQ_NB
+		    || (k0 < SQ_NB && k0 == k1) || stream.get_cursor() != 256 + missing)
+			std::abort();
+		std::memcpy(data, expanded, 32);
+		if (!missing) return;
+		if (missing == 1) {
+			set_king_field(data, k0 == SQ_NB ? 1 : 8, SQ_NB + bit(expanded, 15));
+		} else {
+			set_king_field(data, 1, SQ_NB + bit(expanded, 15));
+			set_king_field(data, 8, SQ_NB + bit(expanded, 16));
+		}
+		for (int i = 0; i < 241; ++i) set_bit(data, 15 + i, bit(expanded, 15 + missing + i));
+	}
+	bool start_unpack() {
+		const int k0 = king_field(data, 1), k1 = king_field(data, 8);
+		if (k0 > SQ_NB + 1 || k1 > SQ_NB + 1 || (k0 < SQ_NB && k0 == k1)) return false;
+		const int missing = (k0 >= SQ_NB) + (k1 >= SQ_NB);
+		bit_limit = 256 + missing;
+		std::memset(expanded, 0, sizeof(expanded));
+		std::memcpy(expanded, data, 32);
+		if (missing == 1) {
+			set_bit(expanded, 15, (k0 >= SQ_NB ? k0 : k1) - SQ_NB);
+		} else if (missing == 2) {
+			set_bit(expanded, 15, k0 - SQ_NB);
+			set_bit(expanded, 16, k1 - SQ_NB);
+		}
+		if (missing) {
+			if (k0 >= SQ_NB) set_king_field(expanded, 1, SQ_NB);
+			if (k1 >= SQ_NB) set_king_field(expanded, 8, SQ_NB);
+			for (int i = 0; i < 241; ++i) set_bit(expanded, 15 + missing + i, bit(data, 15 + i));
+		}
+		stream.set_data(expanded, bit_limit);
+		return true;
+	}
 	// sfenをpackしてdata[32]に格納する。
 	void pack(const Position& pos)
 	{
@@ -199,8 +272,7 @@ struct SfenPacker
 			2/*BISHOP*/, 2/*ROOK*/, 4/*GOLD*/
 		};
 
-		memset(data, 0, 32 /* 256bit */);
-		stream.set_data(data);
+		start_pack();
 
 		// 手番
 		stream.write_one_bit((int)(pos.side_to_move()));
@@ -254,7 +326,7 @@ struct SfenPacker
 		// 綺麗に書けた..気がする。
 
 		// 全部で256bitのはず。(普通の盤面であれば)
-		ASSERT_LV3(stream.get_cursor() == 256);
+		finish_pack();
 	}
 
 	void pack_rawdata(const Piece board[81], const Hand hand[2], Color turn)
@@ -271,8 +343,7 @@ struct SfenPacker
 			2/*BISHOP*/, 2/*ROOK*/, 4/*GOLD*/
 		};
 
-		memset(data, 0, 32 /* 256bit */);
-		stream.set_data(data);
+		start_pack();
 
 		// 手番
 		stream.write_one_bit((int)turn);
@@ -329,15 +400,17 @@ struct SfenPacker
 				write_piecebox_piece_to_stream(pr2);
 		}
 
-		ASSERT_LV3(stream.get_cursor() == 256);
+		finish_pack();
 	}
 
-	void unpack_rawdata(Piece board[81], Hand hand[2], Color& turn)
+	bool unpack_rawdata(Piece board[81], Hand hand[2], Color& turn)
 	{
-		stream.set_data(data);
+		if (!start_unpack()) return false;
 
-		memset(board, 0, sizeof(Piece) * 81);
+		std::memset(board, 0, sizeof(Piece) * 81);
 		hand[BLACK] = hand[WHITE] = HAND_ZERO;
+		int pieceCounts[8]{};
+		constexpr int pieceLimits[8] = {0, 18, 4, 4, 4, 2, 2, 4};
 
 		// 手番
 		turn = (Color)stream.read_one_bit();
@@ -359,21 +432,27 @@ struct SfenPacker
 
 			board[sq] = read_board_piece_from_stream();
 
-			ASSERT_LV3(stream.get_cursor() <= 256);
+			if (stream.error()) return false;
+			if (board[sq] != NO_PIECE
+			    && ++pieceCounts[raw_type_of(board[sq])] > pieceLimits[raw_type_of(board[sq])])
+				return false;
 		}
 
 		// 手駒
-		while (stream.get_cursor() != 256)
+		while (stream.get_cursor() < bit_limit)
 		{
 			// 256になるまで手駒か駒箱の駒が格納されているはず
 			auto pc = read_hand_piece_from_stream();
+			if (stream.error()) return false;
 
 			// 成り駒が返ってきたら、これは駒箱の駒。
 			if (is_promoted(pc))
 				continue;
+			if (++pieceCounts[type_of(pc)] > pieceLimits[type_of(pc)]) return false;
 
 			add_hand(hand[(int)color_of(pc)], type_of(pc));
 		}
+		return !stream.error() && stream.get_cursor() == bit_limit;
 	}
 
 	// data[32]をsfen化して返す。
@@ -382,7 +461,7 @@ struct SfenPacker
 		Piece board[81];
 		Hand hand[2];
 		Color turn;
-		unpack_rawdata(board, hand, turn);
+		if (!unpack_rawdata(board, hand, turn)) return {};
 
 		// boardとhandが確定した。これで局面を構築できる…かも。
 		// Position::sfen()は、board,hand,side_to_move,game_plyしか参照しないので
@@ -462,6 +541,7 @@ struct SfenPacker
 		while (true)
 		{
 			code |= stream.read_one_bit() << bits;
+			if (stream.error()) return NO_PIECE;
 			++bits;
 
 			ASSERT_LV3(bits <= 6);
@@ -470,6 +550,7 @@ struct SfenPacker
 			if (huffman_table[pr].code == code
 				&& huffman_table[pr].bits == bits)
 				goto Found;
+			if (bits >= 6) { stream.invalidate(); return NO_PIECE; }
 		}
 		Found:;
 		if (pr == NO_PIECE_TYPE)
@@ -494,6 +575,7 @@ struct SfenPacker
 		while (true)
 		{
 			code |= stream.read_one_bit() << bits;
+			if (stream.error()) return NO_PIECE;
 			++bits;
 
 			ASSERT_LV3(bits <= 6);
@@ -502,6 +584,7 @@ struct SfenPacker
 				if ((huffman_table[pr].code >> 1) == code
 					&& (huffman_table[pr].bits -1) == bits)
 				goto Found;
+			if (bits >= 5) { stream.invalidate(); return NO_PIECE; }
 		}
 	Found:;
 		ASSERT_LV3(pr != NO_PIECE_TYPE);
@@ -535,10 +618,10 @@ PackedSfen PackedSfen::flipped() const
 
 	SfenPacker unpacker;
 	unpacker.data = const_cast<u8*>(data);
-	unpacker.unpack_rawdata(board, hand, turn);
+	if (!unpacker.unpack_rawdata(board, hand, turn)) return {};
 
 	Piece flipped_board[81];
-	memset(flipped_board, 0, sizeof(flipped_board));
+	std::memset(flipped_board, 0, sizeof(flipped_board));
 
 	for (auto sq : SQ)
 	{
@@ -566,42 +649,28 @@ void PackedSfen::flip()
 
 // 高速化のために直接unpackする関数を追加。かなりしんどい。
 // packer::unpack()とPosition::set()とを合体させて書く。
-Tools::Result Position::set_from_packed_sfen(const PackedSfen& sfen , StateInfo * si, bool mirror , int gamePly_ /* = 0 */)
+std::optional<PositionSetError> Position::set_from_packed_sfen(const PackedSfen& sfen, bool mirror , int gamePly_ /* = 0 */)
 {
 	SfenPacker packer;
 	auto& stream = packer.stream;
-	stream.set_data((u8*)&sfen);
+	packer.data = const_cast<u8*>(sfen.data);
+	if (!packer.start_unpack()) return PositionSetError("Invalid packed SFEN king positions");
 
-	std::memset(static_cast<void*>(this), 0, sizeof(Position));
-	std::memset(static_cast<void*>(si), 0, sizeof(StateInfo));
-	st = si;
+    reset_state();
 
 	// 手番
 	sideToMove = (Color)stream.read_one_bit();
 
-	#if defined(USE_EVAL_LIST)
-
-	// evalListのclear。上でmemsetでゼロクリアしたときにクリアされているが…。
-	evalList.clear();
-
-	// PieceListを更新する上で、どの駒がどこにあるかを設定しなければならないが、
-	// それぞれの駒をどこまで使ったかのカウンター
-	PieceNumber piece_no_count[KING] = { PIECE_NUMBER_ZERO,PIECE_NUMBER_PAWN,PIECE_NUMBER_LANCE,PIECE_NUMBER_KNIGHT,
-		PIECE_NUMBER_SILVER, PIECE_NUMBER_BISHOP, PIECE_NUMBER_ROOK,PIECE_NUMBER_GOLD };
-	#endif
 
 	kingSquare[BLACK] = kingSquare[WHITE] = SQ_NB;
+	int pieceCounts[8]{};
+	constexpr int pieceLimits[8] = {0, 18, 4, 4, 4, 2, 2, 4};
 
 	// まず玉の位置
-	if (mirror)
-	{
-		for (auto c : COLOR)
-			board[Mir((Square)stream.read_n_bit(7))] = make_piece(c, KING);
-	}
-	else
-	{
-		for (auto c : COLOR)
-			board[stream.read_n_bit(7)] = make_piece(c, KING);
+	for (auto c : COLOR) {
+		const Square king = Square(stream.read_n_bit(7));
+		if (king < SQ_NB)
+			board[mirror ? Mir(king) : king] = make_piece(c, KING);
 	}
 
 	// 盤上の駒
@@ -616,6 +685,7 @@ Tools::Result Position::set_from_packed_sfen(const PackedSfen& sfen , StateInfo 
 		{
 			ASSERT_LV3(board[sq] == NO_PIECE);
 			pc = packer.read_board_piece_from_stream();
+			if (stream.error()) return PositionSetError("Invalid packed SFEN length");
 		}
 		else
 		{
@@ -626,64 +696,46 @@ Tools::Result Position::set_from_packed_sfen(const PackedSfen& sfen , StateInfo 
 		// 駒がない場合もあるのでその場合はスキップする。
 		if (pc == NO_PIECE)
 			continue;
+		const PieceType raw = raw_type_of(pc);
+		if (type_of(pc) != KING && ++pieceCounts[raw] > pieceLimits[raw])
+			return PositionSetError("Invalid packed SFEN piece count");
 
 		put_piece(Piece(pc), sq);
 
-	#if defined(USE_EVAL_LIST)
-		// evalListの更新
-		PieceNumber piece_no =
-			(pc == B_KING) ? PIECE_NUMBER_BKING : // 先手玉
-			(pc == W_KING) ? PIECE_NUMBER_WKING : // 後手玉
-			piece_no_count[raw_type_of(pc)]++; // それ以外
-
-		evalList.put_piece(piece_no, sq, pc); // sqの升にpcの駒を配置する
-	#endif
 
 		//cout << sq << ' ' << board[sq] << ' ' << stream.get_cursor() << endl;
 
-		if (stream.get_cursor() > 256)
-			return Tools::Result(Tools::ResultCode::SomeError);
+		if (stream.get_cursor() > packer.bit_limit)
+			return PositionSetError("Invalid packed SFEN length");
 		//ASSERT_LV3(stream.get_cursor() <= 256);
 	}
 
 	// 手駒
 	hand[BLACK] = hand[WHITE] = (Hand)0;
 
-	int i = 0;
-	Piece lastPc = NO_PIECE;
 
-	while (stream.get_cursor() < 256)
+	while (stream.get_cursor() < packer.bit_limit)
 	{
 		// 256になるまで手駒が格納されているはず
 		auto pc = packer.read_hand_piece_from_stream();
+		if (stream.error()) return PositionSetError("Invalid packed SFEN length");
 
 		// 成り駒は、無視する。(これは駒箱の駒)
 		if (is_promoted(pc))
 			continue;
+		if (++pieceCounts[type_of(pc)] > pieceLimits[type_of(pc)])
+			return PositionSetError("Invalid packed SFEN piece count");
 
 		add_hand(hand[(int)color_of(pc)], type_of(pc));
 
-	#if defined(USE_EVAL_LIST)
-		// 何枚目のその駒であるかをカウントしておく。
-		if (lastPc != pc)
-			i = 0;
-		lastPc = pc;
-
-		// FV38などではこの個数分だけpieceListに突っ込まないといけない。
-		PieceType rpc = raw_type_of(pc);
-
-		PieceNumber piece_no = piece_no_count[rpc]++;
-		ASSERT_LV1(is_ok(piece_no));
-		evalList.put_piece(piece_no, color_of(pc), rpc, i++);
-	#endif
 	}
 
-	if (stream.get_cursor() != 256)
+	if (stream.error() || stream.get_cursor() != packer.bit_limit)
 	{
 		// こんな局面はおかしい。デバッグ用。
 		//cout << "Error : set_from_packed_sfen() , position = " << endl << *this << endl;
 		//ASSERT_LV1(false);
-		return Tools::Result(Tools::ResultCode::SomeError);
+		return PositionSetError("Invalid packed SFEN length");
 	}
 
 	gamePly = gamePly_;
@@ -708,7 +760,7 @@ Tools::Result Position::set_from_packed_sfen(const PackedSfen& sfen , StateInfo 
 	st->materialValue = Eval::material(*this);
 #endif
 
-#if defined(USE_CLASSIC_EVAL)
+#if defined(USE_CLASSIC_EVAL) && !defined(EVAL_NNUE) && !defined(EVAL_KPPT) && !defined(EVAL_KPP_KKPT)
 	Eval::compute_eval(*this);
 #endif
 
@@ -719,10 +771,10 @@ Tools::Result Position::set_from_packed_sfen(const PackedSfen& sfen , StateInfo 
 
 	//	sync_cout << sfen() << *this << pieces(BLACK) << pieces(WHITE) << pieces() << sync_endl;
 
-	//if (!is_ok(*this))
+	//if (!pos_is_ok())
 	//	std::cout << "info string Illigal Position?" << endl;
 
-	return Tools::Result::Ok();
+	return std::nullopt;
 }
 
 // 盤面と手駒、手番を与えて、そのsfenを返す。
@@ -732,8 +784,8 @@ std::string Position::sfen_from_rawdata(Piece board[81], Hand hands[2], Color tu
 	// これで正常に変換されるのでは…。
 	Position pos;
 
-	memcpy(&pos.board, board, sizeof(Piece) * 81);
-	memcpy(pos.hand, hands, sizeof(Hand) * 2);
+	std::memcpy(&pos.board, board, sizeof(Piece) * 81);
+	std::memcpy(pos.hand, hands, sizeof(Hand) * 2);
 	pos.sideToMove = turn;
 	pos.gamePly = gamePly_;
 
@@ -744,7 +796,7 @@ std::string Position::sfen_from_rawdata(Piece board[81], Hand hands[2], Color tu
 }
 
 // packされたsfenを得る。引数に指定したバッファに返す。
-void Position::sfen_pack(PackedSfen& sfen)
+void Position::sfen_pack(PackedSfen& sfen) const
 {
 	SfenPacker sp;
 	sp.data = (u8*)&sfen;

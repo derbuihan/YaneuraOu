@@ -4,7 +4,9 @@
 
 #if defined(YANEURAOU_ENGINE_DEEP)
 
+#include <memory>
 #include <mutex>
+#include <vector>
 
 #include <thread>
 #include "../../position.h"
@@ -150,14 +152,13 @@ struct Node {
     // 子ノードが一つも見つからない時は、新しいノードを作成する。
     Node* ReleaseChildrenExceptOne(NodeGarbageCollector* gc, const Move move);
 
-    // このノードがexpand(展開)されたあと、評価関数を呼び出しをするが、それが完了しているかのフラグ。
-    // ※　実際は、フラグ用の変数がもったいないので、move_countを使いまわしている。
-    // ノードはexpandされた時点で評価関数は呼び出されるので、これがfalseであれば、まだ評価関数の評価中であることを意味する。
-    // これがtrueになっていれば、評価関数からの値が反映されている。
-    // 評価関数にはPolicy Networkも含むので、このフラグがtrueになっていれば、各ChildNode(child*)のnnrateに値が反映されていることも保証される。
+    // NN評価(キャッシュ利用を含む)または終端判定が完了したか。
+    // 専用フラグを省くため、move_count == NOT_EXPANDEDを未処理・処理中の印に使う。
+    // NN評価の場合はpolicyも設定済み。詰み・千日手などではNNを呼ばずに処理済みとするため、
+    // trueだけではNN値やnnrateの設定を保証しない。終端ノードは勝敗フラグ等で処理する。
     bool IsEvaled() const { return move_count != NOT_EXPANDED; }
 
-    // Evalした時にEvaledフラグをtrueにする関数
+    // NN評価または終端判定を完了し、訪問回数を0から数えられる状態にする。
     // ※　実際は、フラグ用の変数がもったいないので、move_countを使いまわしている。
     void SetEvaled() { move_count = 0; }
 
@@ -198,6 +199,7 @@ struct Node {
 #endif
 
     // 詰み関連のフラグ
+    int dfpn_horizon = 0;        // 探索済みの絶対手数上限。ルート更新後の再探索判定に使う。
     bool dfpn_checked;            // df-pn調べ済み
     bool dfpn_proven_unsolvable;  // df-pnで詰まないことが証明されている。
     //s16 dfpn_mate_ply : 15; // 詰み手数。0なら詰みなし。プラスならこの局面からの詰みまでの手数。マイナスなら、詰まされるまでの手数。
@@ -270,9 +272,7 @@ class NodeTree {
 class NodeGarbageCollector {
    public:
     // コンストラクタでGCスレッドを開始する。
-    NodeGarbageCollector() :
-        current_thread_id(-1),
-        gc_thread(std::thread([this]() { Worker(); })) {}
+    NodeGarbageCollector() : gc_thread([this]() { Worker(); }) {}
 
     // この間隔ごとにGCを走らせる。
     const int kGCIntervalMs = 100;
@@ -296,8 +296,8 @@ class NodeGarbageCollector {
 
     // --- やねうら王独自拡張
 
-    // GC用のスレッドのスレッドIDを設定する。
-    // これは、WinProcGroup::bindThisThread()を呼び出す時のID。
+    // GC用スレッドのIDとして次回記録する値を設定する。
+    // 現状はIDを記録するだけで、スレッドのアフィニティは変更しない。
     // worker thread自体は、やねうら王フレームワーク側(ThreadPoolクラス)で作成してもらうのではなく
     // コンストラクタで起動させ、デストラクタで終了する感じ。
     void set_thread_id(size_t thread_id) { next_thread_id = (int) thread_id; }
@@ -336,13 +336,12 @@ class NodeGarbageCollector {
 
             // --- やねうら王独自拡張
 
-            // bindThisThreadして欲しいなら、それを行う。
+            // 要求されたIDへの更新だけを行う。アフィニティの設定は未実装。
             if (current_thread_id != next_thread_id)
             {
                 current_thread_id = next_thread_id.load();
 
-                //WinProcGroup::bindThisThread(current_thread_id);
-                // TODO : あとで binderどうにかする。
+                // TODO: NUMA binderによるアフィニティ設定を検討する。
             }
         };
     }
@@ -356,16 +355,16 @@ class NodeGarbageCollector {
 
     // gc_threadの停止フラグ。trueになったら、gc_threadはWorker()から抜けて終了する。
     std::atomic<bool> stop{false};
-    // GC用のthread
-    std::thread gc_thread;
-
     // --- やねうら王独自拡張
 
-    // 現在のスレッドIDを保持しておいて、設定されたものが異なるなら、新しいIDで
-    // WinProcGroup::bindThisThread()を行う。
+    // 現在記録しているIDと、次に記録するよう要求されたID。
+    // IDの更新自体にはアフィニティを変更する効果はない。
 
-    std::atomic<int> current_thread_id;
-    std::atomic<int> next_thread_id;
+    std::atomic<int> current_thread_id{-1};
+    std::atomic<int> next_thread_id{-1};
+
+    // Workerが参照するメンバーの初期化を終えてからスレッドを開始する。
+    std::thread gc_thread;
 };
 
 }  // namespace dlshogi

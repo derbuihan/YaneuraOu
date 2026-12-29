@@ -26,16 +26,16 @@
     <Filter Include="リソース ファイル\eval\kpp_kkpt">
       <UniqueIdentifier>{da7e0fa7-bf52-4802-ac0e-7b3db259ddf6}</UniqueIdentifier>
     </Filter>
-    <Filter Include="リソース ファイル\eval\nnue">
-      <UniqueIdentifier>{f8a06299-f305-4fab-af37-06d5d05b9690}</UniqueIdentifier>
+    <Filter Include="リソース ファイル\nnue">
+      <UniqueIdentifier>{2d00a834-9c46-46de-b05d-470372329d05}</UniqueIdentifier>
     </Filter>
-    <Filter Include="リソース ファイル\eval\nnue\architectures">
+    <Filter Include="リソース ファイル\nnue\architectures">
       <UniqueIdentifier>{f5b056d1-3ff2-456f-b355-2e1bf03c8047}</UniqueIdentifier>
     </Filter>
-    <Filter Include="リソース ファイル\eval\nnue\features">
+    <Filter Include="リソース ファイル\nnue\features">
       <UniqueIdentifier>{834f320f-c9fd-430a-9768-3a781b14b0b4}</UniqueIdentifier>
     </Filter>
-    <Filter Include="リソース ファイル\eval\nnue\layers">
+    <Filter Include="リソース ファイル\nnue\layers">
       <UniqueIdentifier>{4c668a86-42fd-403c-9b17-80360d9c8db9}</UniqueIdentifier>
     </Filter>
     <Filter Include="リソース ファイル\engine\yaneuraou-engine">
@@ -59,9 +59,6 @@
     <Filter Include="リソース ファイル\mate">
       <UniqueIdentifier>{ecd5f9f1-13cf-4dd8-b466-6b8b4ad4ad0b}</UniqueIdentifier>
     </Filter>
-    <Filter Include="リソース ファイル\engine\tanuki-mate-engine">
-      <UniqueIdentifier>{4848b7b4-f5f3-4fa3-84f5-a5dd21e63f3c}</UniqueIdentifier>
-    </Filter>
     <Filter Include="リソース ファイル\engine\yaneuraou-mate-engine">
       <UniqueIdentifier>{83e2b88b-605b-4d0d-9ade-bdfb8d89efdd}</UniqueIdentifier>
     </Filter>
@@ -71,6 +68,9 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="evaluate.h">
+      <Filter>リソース ファイル</Filter>
+    </ClInclude>
+    <ClInclude Include="attacks.h">
       <Filter>リソース ファイル</Filter>
     </ClInclude>
     <ClInclude Include="bitboard.h">
@@ -91,6 +91,12 @@
     <ClInclude Include="extra\bitop.h">
       <Filter>リソース ファイル\extra</Filter>
     </ClInclude>
+    <ClInclude Include="extra\generic_worker.h">
+      <Filter>リソース ファイル\extra</Filter>
+    </ClInclude>
+    <ClInclude Include="extra\generic_thread.h">
+      <Filter>リソース ファイル\extra</Filter>
+    </ClInclude>
     <ClInclude Include="extra\tools.h">
       <Filter>リソース ファイル\extra</Filter>
     </ClInclude>
@@ -98,6 +104,9 @@
       <Filter>リソース ファイル\extra</Filter>
     </ClInclude>
     <ClInclude Include="extra\parser.h">
+      <Filter>リソース ファイル\extra</Filter>
+    </ClInclude>
+    <ClInclude Include="extra\sfen_packer.h">
       <Filter>リソース ファイル\extra</Filter>
     </ClInclude>
     <ClInclude Include="extra\long_effect.h">
@@ -112,86 +121,77 @@
     <ClInclude Include="extra\key128.h">
       <Filter>リソース ファイル\extra</Filter>
     </ClInclude>
-    <ClInclude Include="eval\evaluate_io.h">
-      <Filter>リソース ファイル\eval</Filter>
-    </ClInclude>
-    <ClInclude Include="eval\evaluate_common.h">
-      <Filter>リソース ファイル\eval</Filter>
-    </ClInclude>
-    <ClInclude Include="eval\evalsum.h">
-      <Filter>リソース ファイル\eval</Filter>
-    </ClInclude>
     <ClInclude Include="eval\kppt\evaluate_kppt.h">
       <Filter>リソース ファイル\eval\kppt</Filter>
     </ClInclude>
     <ClInclude Include="eval\kpp_kkpt\evaluate_kpp_kkpt.h">
       <Filter>リソース ファイル\eval\kpp_kkpt</Filter>
     </ClInclude>
-    <ClInclude Include="eval\evaluate_mir_inv_tools.h">
-      <Filter>リソース ファイル\eval</Filter>
+    <ClInclude Include="nnue\network.h">
+      <Filter>リソース ファイル\nnue</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\evaluate_nnue.h">
-      <Filter>リソース ファイル\eval\nnue</Filter>
+    <ClInclude Include="nnue\nnue_accumulator.h">
+      <Filter>リソース ファイル\nnue</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\nnue_accumulator.h">
-      <Filter>リソース ファイル\eval\nnue</Filter>
+    <ClInclude Include="nnue\nnue_architecture.h">
+      <Filter>リソース ファイル\nnue</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\nnue_architecture.h">
-      <Filter>リソース ファイル\eval\nnue</Filter>
+    <ClInclude Include="nnue\nnz_helper.h">
+      <Filter>リソース ファイル\nnue</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\nnue_common.h">
-      <Filter>リソース ファイル\eval\nnue</Filter>
+    <ClInclude Include="nnue\nnue_common.h">
+      <Filter>リソース ファイル\nnue</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\nnue_feature_transformer.h">
-      <Filter>リソース ファイル\eval\nnue</Filter>
+    <ClInclude Include="nnue\nnue_feature_transformer.h">
+      <Filter>リソース ファイル\nnue</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\nnue_test_command.h">
-      <Filter>リソース ファイル\eval\nnue</Filter>
+    <ClInclude Include="nnue\nnue_test_command.h">
+      <Filter>リソース ファイル\nnue</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\features\feature_set.h">
-      <Filter>リソース ファイル\eval\nnue\features</Filter>
+    <ClInclude Include="nnue\features\feature_set.h">
+      <Filter>リソース ファイル\nnue\features</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\features\features_common.h">
-      <Filter>リソース ファイル\eval\nnue\features</Filter>
+    <ClInclude Include="nnue\features\features_common.h">
+      <Filter>リソース ファイル\nnue\features</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\features\half_kp.h">
-      <Filter>リソース ファイル\eval\nnue\features</Filter>
+    <ClInclude Include="nnue\features\king_piece_helpers.h">
+      <Filter>リソース ファイル\nnue\features</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\features\half_relative_kp.h">
-      <Filter>リソース ファイル\eval\nnue\features</Filter>
+    <ClInclude Include="nnue\features\half_kp.h">
+      <Filter>リソース ファイル\nnue\features</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\features\index_list.h">
-      <Filter>リソース ファイル\eval\nnue\features</Filter>
+    <ClInclude Include="nnue\features\half_relative_kp.h">
+      <Filter>リソース ファイル\nnue\features</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\features\k.h">
-      <Filter>リソース ファイル\eval\nnue\features</Filter>
+    <ClInclude Include="nnue\features\index_list.h">
+      <Filter>リソース ファイル\nnue\features</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\features\p.h">
-      <Filter>リソース ファイル\eval\nnue\features</Filter>
+    <ClInclude Include="nnue\features\k.h">
+      <Filter>リソース ファイル\nnue\features</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\layers\affine_transform.h">
-      <Filter>リソース ファイル\eval\nnue\layers</Filter>
+    <ClInclude Include="nnue\features\p.h">
+      <Filter>リソース ファイル\nnue\features</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\layers\affine_transform_sparse_input.h">
-      <Filter>リソース ファイル\eval\nnue\layers</Filter>
+    <ClInclude Include="nnue\layers\affine_transform.h">
+      <Filter>リソース ファイル\nnue\layers</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\layers\clipped_relu.h">
-      <Filter>リソース ファイル\eval\nnue\layers</Filter>
+    <ClInclude Include="nnue\layers\affine_transform_sparse_input.h">
+      <Filter>リソース ファイル\nnue\layers</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\layers\input_slice.h">
-      <Filter>リソース ファイル\eval\nnue\layers</Filter>
+    <ClInclude Include="nnue\layers\clipped_relu.h">
+      <Filter>リソース ファイル\nnue\layers</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\layers\simd.h">
-      <Filter>リソース ファイル\eval\nnue\layers</Filter>
+    <ClInclude Include="nnue\layers\input_slice.h">
+      <Filter>リソース ファイル\nnue\layers</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\layers\sum.h">
-      <Filter>リソース ファイル\eval\nnue\layers</Filter>
+    <ClInclude Include="nnue\simd.h">
+      <Filter>リソース ファイル\nnue</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\architectures\halfkp_256x2-32-32.h">
-      <Filter>リソース ファイル\eval\nnue\architectures</Filter>
+    <ClInclude Include="nnue\architectures\halfkp_256x2-32-32.h">
+      <Filter>リソース ファイル\nnue\architectures</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\architectures\kp_256x2-32-32.h">
-      <Filter>リソース ファイル\eval\nnue\architectures</Filter>
+    <ClInclude Include="nnue\architectures\kp_256x2-32-32.h">
+      <Filter>リソース ファイル\nnue\architectures</Filter>
     </ClInclude>
     <ClInclude Include="usi.h">
       <Filter>リソース ファイル</Filter>
@@ -211,14 +211,14 @@
     <ClInclude Include="thread_native.h">
       <Filter>リソース ファイル</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\features\half_kpe9.h">
-      <Filter>リソース ファイル\eval\nnue\features</Filter>
+    <ClInclude Include="nnue\features\half_kpe9.h">
+      <Filter>リソース ファイル\nnue\features</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\features\pe9.h">
-      <Filter>リソース ファイル\eval\nnue\features</Filter>
+    <ClInclude Include="nnue\features\pe9.h">
+      <Filter>リソース ファイル\nnue\features</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\architectures\halfkpe9_256x2-32-32.h">
-      <Filter>リソース ファイル\eval\nnue\architectures</Filter>
+    <ClInclude Include="nnue\architectures\halfkpe9_256x2-32-32.h">
+      <Filter>リソース ファイル\nnue\architectures</Filter>
     </ClInclude>
     <ClInclude Include="book\apery_book.h">
       <Filter>リソース ファイル\book</Filter>
@@ -256,20 +256,11 @@
     <ClInclude Include="testcmd\unit_test.h">
       <Filter>リソース ファイル\testcmd</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\features\half_kp_vm.h">
-      <Filter>リソース ファイル\eval\nnue\features</Filter>
+    <ClInclude Include="nnue\features\half_kp_vm.h">
+      <Filter>リソース ファイル\nnue\features</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\architectures\halfkpvm_256x2-32-32.h">
-      <Filter>リソース ファイル\eval\nnue\architectures</Filter>
-    </ClInclude>
-    <ClInclude Include="eval\nnue\architectures\halfkp_512x2-16-32.h">
-      <Filter>リソース ファイル\eval\nnue\architectures</Filter>
-    </ClInclude>
-    <ClInclude Include="eval\nnue\architectures\halfkp_1024x2-8-32.h">
-      <Filter>リソース ファイル\eval\nnue\architectures</Filter>
-    </ClInclude>
-    <ClInclude Include="eval\nnue\architectures\halfkp_1024x2-8-64.h">
-      <Filter>リソース ファイル\eval\nnue\architectures</Filter>
+    <ClInclude Include="nnue\architectures\halfkpvm_256x2-32-32.h">
+      <Filter>リソース ファイル\nnue\architectures</Filter>
     </ClInclude>
     <ClInclude Include="memory.h">
       <Filter>リソース ファイル</Filter>
@@ -301,6 +292,12 @@
     <ClInclude Include="engine\yaneuraou-engine\yaneuraou-search.h">
       <Filter>リソース ファイル\engine\yaneuraou-engine</Filter>
     </ClInclude>
+    <ClInclude Include="engine\yaneuraou-engine\yaneuraou-engine.h">
+      <Filter>リソース ファイル\engine\yaneuraou-engine</Filter>
+    </ClInclude>
+    <ClInclude Include="engine\yaneuraou-engine\search_tuning.h">
+      <Filter>リソース ファイル\engine\yaneuraou-engine</Filter>
+    </ClInclude>
     <ClInclude Include="score.h">
       <Filter>リソース ファイル</Filter>
     </ClInclude>
@@ -313,10 +310,16 @@
     <ClInclude Include="engine\dlshogi-engine\FukauraOuEngine.h">
       <Filter>リソース ファイル\engine\dlshogi-engine</Filter>
     </ClInclude>
+    <ClInclude Include="engine\dlshogi-engine\FukauraOuWorker.h">
+      <Filter>リソース ファイル\engine\dlshogi-engine</Filter>
+    </ClInclude>
     <ClInclude Include="engine\dlshogi-engine\dlshogi_searcher.h">
       <Filter>リソース ファイル\engine\dlshogi-engine</Filter>
     </ClInclude>
     <ClInclude Include="engine\dlshogi-engine\PvMateSearch.h">
+      <Filter>リソース ファイル\engine\dlshogi-engine</Filter>
+    </ClInclude>
+    <ClInclude Include="engine\dlshogi-engine\SearchLimits.h">
       <Filter>リソース ファイル\engine\dlshogi-engine</Filter>
     </ClInclude>
     <ClInclude Include="engine\dlshogi-engine\SearchOptions.h">
@@ -340,33 +343,24 @@
     <ClInclude Include="shm_unix.h">
       <Filter>リソース ファイル</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\architectures\sfnn-1536.h">
-      <Filter>リソース ファイル\eval\nnue\architectures</Filter>
+    <ClInclude Include="nnue\features\half_ka1.h">
+      <Filter>リソース ファイル\nnue\features</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\layers\affine_transform_explicit.h">
-      <Filter>リソース ファイル\eval\nnue\layers</Filter>
+    <ClInclude Include="nnue\features\half_ka_hm1.h">
+      <Filter>リソース ファイル\nnue\features</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\layers\affine_transform_sparse_input_explicit.h">
-      <Filter>リソース ファイル\eval\nnue\layers</Filter>
+    <ClInclude Include="nnue\features\half_ka_hm2.h">
+      <Filter>リソース ファイル\nnue\features</Filter>
     </ClInclude>
-    <ClInclude Include="eval\nnue\layers\clipped_relu_explicit.h">
-      <Filter>リソース ファイル\eval\nnue\layers</Filter>
-    </ClInclude>
-    <ClInclude Include="eval\nnue\features\half_ka1.h">
-      <Filter>リソース ファイル\eval\nnue\features</Filter>
-    </ClInclude>
-    <ClInclude Include="eval\nnue\features\half_ka_hm1.h">
-      <Filter>リソース ファイル\eval\nnue\features</Filter>
-    </ClInclude>
-    <ClInclude Include="eval\nnue\features\half_ka_hm2.h">
-      <Filter>リソース ファイル\eval\nnue\features</Filter>
-    </ClInclude>
-    <ClInclude Include="eval\nnue\features\half_ka2.h">
-      <Filter>リソース ファイル\eval\nnue\features</Filter>
+    <ClInclude Include="nnue\features\half_ka2.h">
+      <Filter>リソース ファイル\nnue\features</Filter>
     </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="movegen.cpp">
+      <Filter>リソース ファイル</Filter>
+    </ClCompile>
+    <ClCompile Include="attacks.cpp">
       <Filter>リソース ファイル</Filter>
     </ClCompile>
     <ClCompile Include="bitboard.cpp">
@@ -396,14 +390,14 @@
     <ClCompile Include="extra\tools.cpp">
       <Filter>リソース ファイル\extra</Filter>
     </ClCompile>
+    <ClCompile Include="extra\generic_thread.cpp">
+      <Filter>リソース ファイル\extra</Filter>
+    </ClCompile>
     <ClCompile Include="extra\system_io.cpp">
       <Filter>リソース ファイル\extra</Filter>
     </ClCompile>
     <ClCompile Include="extra\parser.cpp">
       <Filter>リソース ファイル\extra</Filter>
-    </ClCompile>
-    <ClCompile Include="eval\evaluate_bona_piece.cpp">
-      <Filter>リソース ファイル\eval</Filter>
     </ClCompile>
     <ClCompile Include="engine\user-engine\user-search.cpp">
       <Filter>リソース ファイル\engine\user-engine</Filter>
@@ -411,11 +405,8 @@
     <ClCompile Include="extra\sfen_packer.cpp">
       <Filter>リソース ファイル\extra</Filter>
     </ClCompile>
-    <ClCompile Include="eval\evaluate_io.cpp">
-      <Filter>リソース ファイル\eval</Filter>
-    </ClCompile>
-    <ClCompile Include="eval\evaluate.cpp">
-      <Filter>リソース ファイル\eval</Filter>
+    <ClCompile Include="evaluate.cpp">
+      <Filter>リソース ファイル</Filter>
     </ClCompile>
     <ClCompile Include="eval\kppt\evaluate_kppt.cpp">
       <Filter>リソース ファイル\eval\kppt</Filter>
@@ -423,26 +414,23 @@
     <ClCompile Include="eval\kpp_kkpt\evaluate_kpp_kkpt.cpp">
       <Filter>リソース ファイル\eval\kpp_kkpt</Filter>
     </ClCompile>
-    <ClCompile Include="eval\evaluate_mir_inv_tools.cpp">
-      <Filter>リソース ファイル\eval</Filter>
+    <ClCompile Include="nnue\network.cpp">
+      <Filter>リソース ファイル\nnue</Filter>
     </ClCompile>
-    <ClCompile Include="eval\nnue\evaluate_nnue.cpp">
-      <Filter>リソース ファイル\eval\nnue</Filter>
+    <ClCompile Include="nnue\nnue_test_command.cpp">
+      <Filter>リソース ファイル\nnue</Filter>
     </ClCompile>
-    <ClCompile Include="eval\nnue\nnue_test_command.cpp">
-      <Filter>リソース ファイル\eval\nnue</Filter>
+    <ClCompile Include="nnue\features\half_kp.cpp">
+      <Filter>リソース ファイル\nnue\features</Filter>
     </ClCompile>
-    <ClCompile Include="eval\nnue\features\half_kp.cpp">
-      <Filter>リソース ファイル\eval\nnue\features</Filter>
+    <ClCompile Include="nnue\features\half_relative_kp.cpp">
+      <Filter>リソース ファイル\nnue\features</Filter>
     </ClCompile>
-    <ClCompile Include="eval\nnue\features\half_relative_kp.cpp">
-      <Filter>リソース ファイル\eval\nnue\features</Filter>
+    <ClCompile Include="nnue\features\k.cpp">
+      <Filter>リソース ファイル\nnue\features</Filter>
     </ClCompile>
-    <ClCompile Include="eval\nnue\features\k.cpp">
-      <Filter>リソース ファイル\eval\nnue\features</Filter>
-    </ClCompile>
-    <ClCompile Include="eval\nnue\features\p.cpp">
-      <Filter>リソース ファイル\eval\nnue\features</Filter>
+    <ClCompile Include="nnue\features\p.cpp">
+      <Filter>リソース ファイル\nnue\features</Filter>
     </ClCompile>
     <ClCompile Include="types.cpp">
       <Filter>リソース ファイル</Filter>
@@ -462,11 +450,17 @@
     <ClCompile Include="engine\yaneuraou-engine\yaneuraou-search.cpp">
       <Filter>リソース ファイル\engine\yaneuraou-engine</Filter>
     </ClCompile>
-    <ClCompile Include="eval\nnue\features\half_kpe9.cpp">
-      <Filter>リソース ファイル\eval\nnue\features</Filter>
+    <ClCompile Include="engine\yaneuraou-engine\yaneuraou-engine.cpp">
+      <Filter>リソース ファイル\engine\yaneuraou-engine</Filter>
     </ClCompile>
-    <ClCompile Include="eval\nnue\features\pe9.cpp">
-      <Filter>リソース ファイル\eval\nnue\features</Filter>
+    <ClCompile Include="engine\yaneuraou-engine\qsearch_psv.cpp">
+      <Filter>リソース ファイル\engine\yaneuraou-engine</Filter>
+    </ClCompile>
+    <ClCompile Include="nnue\features\half_kpe9.cpp">
+      <Filter>リソース ファイル\nnue\features</Filter>
+    </ClCompile>
+    <ClCompile Include="nnue\features\pe9.cpp">
+      <Filter>リソース ファイル\nnue\features</Filter>
     </ClCompile>
     <ClCompile Include="eval\material\evaluate_material.cpp">
       <Filter>リソース ファイル\eval\material</Filter>
@@ -501,6 +495,9 @@
     <ClCompile Include="mate\mate.cpp">
       <Filter>リソース ファイル\mate</Filter>
     </ClCompile>
+    <ClCompile Include="mate\gps_dfpn\osl_arena_map.cpp">
+      <Filter>リソース ファイル\mate</Filter>
+    </ClCompile>
     <ClCompile Include="mate\mate_solver.cpp">
       <Filter>リソース ファイル\mate</Filter>
     </ClCompile>
@@ -509,9 +506,6 @@
     </ClCompile>
     <ClCompile Include="engine\yaneuraou-mate-engine\yaneuraou-mate-search.cpp">
       <Filter>リソース ファイル\engine\yaneuraou-mate-engine</Filter>
-    </ClCompile>
-    <ClCompile Include="engine\tanuki-mate-engine\tanuki-mate-search.cpp">
-      <Filter>リソース ファイル\engine\tanuki-mate-engine</Filter>
     </ClCompile>
     <ClCompile Include="testcmd\normal_test_cmd.cpp">
       <Filter>リソース ファイル\testcmd</Filter>
@@ -522,8 +516,11 @@
     <ClCompile Include="testcmd\unit_test.cpp">
       <Filter>リソース ファイル\testcmd</Filter>
     </ClCompile>
-    <ClCompile Include="eval\nnue\features\half_kp_vm.cpp">
-      <Filter>リソース ファイル\eval\nnue\features</Filter>
+    <ClCompile Include="testcmd\position_test.cpp">
+      <Filter>リソース ファイル\testcmd</Filter>
+    </ClCompile>
+    <ClCompile Include="nnue\features\half_kp_vm.cpp">
+      <Filter>リソース ファイル\nnue\features</Filter>
     </ClCompile>
     <ClCompile Include="book\makebook2025.cpp">
       <Filter>リソース ファイル\book</Filter>
@@ -540,9 +537,6 @@
     <ClCompile Include="benchmark.cpp">
       <Filter>リソース ファイル</Filter>
     </ClCompile>
-    <ClCompile Include="search.cpp">
-      <Filter>リソース ファイル</Filter>
-    </ClCompile>
     <ClCompile Include="score.cpp">
       <Filter>リソース ファイル</Filter>
     </ClCompile>
@@ -550,6 +544,9 @@
       <Filter>リソース ファイル</Filter>
     </ClCompile>
     <ClCompile Include="engine\dlshogi-engine\FukauraOuEngine.cpp">
+      <Filter>リソース ファイル\engine\dlshogi-engine</Filter>
+    </ClCompile>
+    <ClCompile Include="engine\dlshogi-engine\FukauraOuWorker.cpp">
       <Filter>リソース ファイル\engine\dlshogi-engine</Filter>
     </ClCompile>
     <ClCompile Include="engine\dlshogi-engine\dlshogi_searcher.cpp">
@@ -570,17 +567,17 @@
     <ClCompile Include="engine\dlshogi-engine\UctSearch.cpp">
       <Filter>リソース ファイル\engine\dlshogi-engine</Filter>
     </ClCompile>
-    <ClCompile Include="eval\nnue\features\half_ka1.cpp">
-      <Filter>リソース ファイル\eval\nnue\features</Filter>
+    <ClCompile Include="nnue\features\half_ka1.cpp">
+      <Filter>リソース ファイル\nnue\features</Filter>
     </ClCompile>
-    <ClCompile Include="eval\nnue\features\half_ka_hm1.cpp">
-      <Filter>リソース ファイル\eval\nnue\features</Filter>
+    <ClCompile Include="nnue\features\half_ka_hm1.cpp">
+      <Filter>リソース ファイル\nnue\features</Filter>
     </ClCompile>
-    <ClCompile Include="eval\nnue\features\half_ka_hm2.cpp">
-      <Filter>リソース ファイル\eval\nnue\features</Filter>
+    <ClCompile Include="nnue\features\half_ka_hm2.cpp">
+      <Filter>リソース ファイル\nnue\features</Filter>
     </ClCompile>
-    <ClCompile Include="eval\nnue\features\half_ka2.cpp">
-      <Filter>リソース ファイル\eval\nnue\features</Filter>
+    <ClCompile Include="nnue\features\half_ka2.cpp">
+      <Filter>リソース ファイル\nnue\features</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>

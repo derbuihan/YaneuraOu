@@ -1,20 +1,52 @@
 ﻿#include "engine.h"
-#include "extra/tools.h"
 
 #include <algorithm>
-#include <atomic>
-#include <chrono>
-#include <thread>
+#include <cassert>
+#include <filesystem>
+#include <iosfwd>
+#include <memory>
+#include <ostream>
+#include <sstream>
+#include <string_view>
+#include <utility>
+#include <vector>
 
+#if !STOCKFISH
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#endif
+
+#include "evaluate.h"
 #include "misc.h"
+#if STOCKFISH
+#include "nnue/network.h"
+#include "nnue/nnue_common.h"
+#endif
+#include "numa.h"
 #include "perft.h"
+#include "position.h"
 #include "search.h"
-#include "thread.h"
+#if STOCKFISH
+#include "shm.h"
+#include "syzygy/tbprobe.h"
+#endif
 #include "types.h"
+#include "usi.h"
 #include "usioption.h"
-#include "book/book.h"
+
+#if !STOCKFISH
+#include "extra/tools.h"
+#endif
 
 namespace YaneuraOu {
+
+#if STOCKFISH
+namespace NN = Eval::NNUE;
+#endif
+
+int MaxThreads = std::max(1024, 4 * int(get_hardware_concurrency()));
 
 // The default configuration will attempt to group L3 domains up to 32 threads.
 // This size was found to be a good balance between the Elo gain of increased
@@ -29,47 +61,154 @@ namespace YaneuraOu {
 
 constexpr NumaAutoPolicy DefaultNumaPolicy = BundledL3Policy{32};
 
+#if STOCKFISH
+Engine::Engine(std::optional<std::filesystem::path> path) :
+    binaryDirectory(path ? CommandLine::get_binary_directory(*path) : std::filesystem::path{}),
+    numaContext(NumaConfig::from_system(DefaultNumaPolicy)),
+    threads(),
+    networkFile{std::nullopt, ""},
+    network(numaContext, get_default_network()) {
+
+    pos.set(StartFEN, false);
+
+    options.add(  //
+      "Debug Log File", Option("", [](const Option& o) {
+          start_logger(path_from_utf8(std::string(o)));
+          return std::nullopt;
+      }));
+
+    options.add(  //
+      "NumaPolicy", Option("auto", [this](const Option& o) {
+          if (!set_numa_config_from_option(o))
+              return "NumaPolicy: invalid value '" + std::string(o) + "', keeping previous config.";
+          return numa_config_information_as_string() + "\n"
+               + thread_allocation_information_as_string();
+      }));
+
+    options.add(  //
+      "Threads", Option(1, 1, MaxThreads, [this](const Option&) {
+          resize_threads();
+          return thread_allocation_information_as_string();
+      }));
+
+    options.add(  //
+      "Hash", Option(16, 1, MaxHashMB, [this](const Option& o) {
+          set_tt_size(o);
+          return std::nullopt;
+      }));
+
+    options.add(  //
+      "Clear Hash", Option([this](const Option&) {
+          search_clear();
+          return std::nullopt;
+      }));
+
+    options.add(  //
+      "Ponder", Option(false));
+
+    options.add(  //
+      "MultiPV", Option(1, 1, MAX_MOVES));
+
+    options.add("Skill Level", Option(20, 0, 20));
+
+    options.add("Move Overhead", Option(10, 0, 5000));
+
+    options.add("nodestime", Option(0, 0, 10000));
+
+    options.add("UCI_Chess960", Option(false));
+
+    options.add("UCI_LimitStrength", Option(false));
+
+    options.add("UCI_Elo",
+                Option(Stockfish::Search::Skill::LowestElo, Stockfish::Search::Skill::LowestElo,
+                       Stockfish::Search::Skill::HighestElo));
+
+    options.add("UCI_ShowWDL", Option(false));
+
+    options.add(  //
+      "SyzygyPath", Option("", [](const Option& o) {
+          Tablebases::init(o);
+          return std::nullopt;
+      }));
+
+    options.add("SyzygyProbeDepth", Option(1, 1, 100));
+
+    options.add("Syzygy50MoveRule", Option(true));
+
+    options.add("SyzygyProbeLimit", Option(7, 0, 7));
+
+    options.add(  //
+      "EvalFile", Option(EvalFileDefaultName, [this](const Option& o) {
+          load_network(path_from_utf8(std::string(o)));
+          return std::nullopt;
+      }));
+
+    threads.clear();
+    threads.ensure_network_replicated();
+    resize_threads();
+}
+
+#else
 Engine::Engine() :
-	numaContext(NumaConfig::from_system(DefaultNumaPolicy)),
-	states(new std::deque<StateInfo>(1)),
-	threads()
+	numaContext(NumaConfig::from_system(DefaultNumaPolicy))
 {
+    // USIEngineを介さない組み込みでは、必要な通知だけ登録できるようにする。
+    updateContext.onUpdateNoMoves = [](const Search::InfoShort&) {};
+    updateContext.onUpdateFull = [](const Search::InfoFull&) {};
+    updateContext.onIter = [](const Search::InfoIteration&) {};
+    bestmoveCallback = [](std::string_view, std::string_view) {};
+    updateContext.onBestmove = [this](std::string_view bestmove, std::string_view ponder) {
+        if (!bestmoveSuppressed.load(std::memory_order_acquire) && bestmoveCallback)
+            bestmoveCallback(bestmove, ponder);
+    };
+    updateContext.onStart = [] {};
+    updateContext.onUpdateString = [](std::string_view) {};
 
 #if !defined(USE_CLASSIC_EVAL)
 	// 局面は平手の開始局面にしておく。
-	pos.set(StartSFEN, &states->back());
+	pos.set(StartSFEN);
 	// ⚠ CLASSIC EVALは、Position::set()の途中でcompute_eval()を呼び出すので
 	//     その時に評価関数の初期化がなされるが、その時点では評価関数の読み込みが
 	//     完了していないので、アクセス違反で落ちる。
 #endif
 
-	//resize_threads();
-	// ⚠ スレッドは置換表のクリアなどで必要になるので、
-	//     このタイミングでresize_threads()を呼び出すことで、
-	//      options["Threads"]の設定を仮に反映させたいのだが、
-	//     派生classのコンストラクタの初期化が終わっていないので、ここから呼び出しても
-	//     派生class側のresize_threads()が呼び出されない。
-	//     そこで仕方がないのでadd_options()のタイミングでresize_threads()を呼び出すことにする。
+    // 派生クラスの初期化前なので、ここではスレッドを生成しない。
+    // オプション登録と派生クラスの初期化後にresize_threads()で設定を反映する。
+    // リソース設定を遅延反映するエンジンでは、isready()でまとめて反映する。
 
+}
+
+void IEngine::read_option_files() {
+    // optionの変更やon_changeが探索中のWorkerに影響しないよう、先に待つ。
+    wait_for_search_finished();
+    auto& options = get_options();
+    options.read_engine_options("engine_options.txt");
+
+    if (options.count("EvalDir"))
+    {
+        const auto evalOptionsPath = path_from_utf8(options["EvalDir"]) / "eval_options.txt";
+        options.read_engine_options(evalOptionsPath.u8string());
+    }
 }
 
 void Engine::usi()
 {
-#if STOCKFISH
-    sync_cout << "id name " << engine_info(true) << "\n" << engine.get_options() << sync_endl;
+/* // STOCKFISH
+    sync_cout << "id name " << engine_info(true) << "\n"
+              << engine.get_options() << sync_endl;
+
     sync_cout << "uciok" << sync_endl;
-#else
+*/
     sync_cout << "id name "
               << engine_info(get_engine_name(), get_engine_author(), get_engine_version(),
                              get_eval_name())
               << get_options() << sync_endl;
 
     sync_cout << "usiok" << sync_endl;
-#endif
 }
 
 // どのエンジンでも共通で必要なエンジンオプションを生やす。
-// "NumaPolicy","DebugLogFile","DepthLimit", "NodesLimit", "DebugLogFile"
+// NumaPolicy、USI_Ponder、Stochastic_Ponder、DepthLimit、NodesLimit、DebugLogFile。
 void Engine::add_base_options() {
 
     // NumaPolicy
@@ -103,18 +242,10 @@ void Engine::add_base_options() {
     // ponderの有無
     // 📝 TimeManagementがこのoptionを持っていることを仮定している。
     // 🤔 思考Engineである以上はUSI_Ponderをサポートすべきだと思う。
-    options.add(  //
-      "USI_Ponder", Option(false, [this](const Option& o) {
-          usi_ponder = o;
-          return std::nullopt;
-      }));
+    options.add("USI_Ponder", Option(false));
 
 	// 確率的Ponder
-	options.add(  //
-      "Stochastic_Ponder", Option(false, [this](const Option& o) {
-          stochastic_ponder = o;
-		return std::nullopt;
-	}));
+	options.add("Stochastic_Ponder", Option(false));
 
     // 🤔 思考エンジンである以上、limits.depth, nodesには従うはずで、
     //     これを固定で制限する思考エンジンオプションはdefaultで生えてていいと思うんだよなー。
@@ -157,27 +288,14 @@ void Engine::add_options() {
     // 基本オプションを生やす。
     add_base_options();
 
-#if STOCKFISH
-    // Stockfishには、探索部を初期化するエンジンオプションがあるが使わないので未サポートとする。
-    options.add(  //
-      "Clear Hash", Option([this](const Option&) {
-          search_clear();
-          return std::nullopt;
-      }));
-#endif
-
-    // このタイミングで"Threads"の設定を仮に反映させる。
-    // 📝 Threadsを1以上にしておかないと、このあと置換表のクリアなど、
-    //     複数スレッドを用いて行うことができなくなるため。
-    // ⚠ ここで、派生class側のresize_threads()ではなく、
-    //	   このclassのresize_threads()を呼び出すことに注意。
-    //     派生class側のresize_threads()は、"USI_Hash"を参照して
-    //     置換表を初期化するコードが書かれているかもしれないが、
-    //     いま時点では、"USI_Hash"のoptionをaddしていないのでエラーとなる。
-    // Engine::resize_threads();
-	// → thread数が0のときは初期化をskipするようにしたからこれはなくてもいいと思う。
+    // ここでは共通オプションの登録だけを行う。
+    // スレッド生成・TT確保は各Engineの初期化経路で行い、
+    // 遅延反映を使うエンジンではisready()で設定をまとめて反映する。
 }
 
+#endif
+
+#if !STOCKFISH
 // NumaConfig(numaContextのこと)を Options["NumaPolicy"]の値 から設定する。
 bool Engine::set_numa_config_from_option(const std::string& o) {
     // 遅延反映を使うエンジンでは、検証済みのNUMA構成をisready()まで保持する。
@@ -196,36 +314,36 @@ bool Engine::set_numa_config_from_option(const std::string& o) {
         set_config(NumaConfig::from_system(DefaultNumaPolicy, false));
     else if (o == "none")
         set_config(NumaConfig{});
-	else
-	{
+    else
+    {
         auto parsed = NumaConfig::from_string(o);
         if (!parsed.has_value())
             return false;
         set_config(std::move(*parsed));
-	}
+    }
 
     if (deferResourceOptions)
         return true;
 
-	// Force reallocation of threads in case affinities need to change.
-	resize_threads();
-	threads.ensure_network_replicated();
+    // Force reallocation of threads in case affinities need to change.
+    // アフィニティーの変更に備え、スレッドを再生成する。
+    resize_threads();
+    return true;
+}
+
+bool Engine::apply_pending_numa_config() {
+    if (!pendingNumaConfig)
+        return false;
+
+    numaContext.set_numa_config(std::move(*pendingNumaConfig));
+    pendingNumaConfig.reset();
     return true;
 }
 
 
 // blocking call to wait for search to finish
-// 探索が完了のを待機する。(完了したらリターンする)
-void Engine::wait_for_search_finished() {
-#if !STOCKFISH
-	// やねうら王では、まだスレッド初期化が終わっていない可能性がある。
-	// スレッドが生成されていないとmain_thread()がないので、この場合、無視する。
-    if (!threads.size())
-        return;
-#endif
-
-	threads.main_thread()->wait_for_search_finished();
-}
+// 探索の完了を待機する。(完了したらリターンする)
+void Engine::wait_for_search_finished() {}
 
 // "position"コマンドの下請け。
 // sfen文字列 + movesのあとに書かれていた(USIの)指し手文字列から、現在の局面を設定する。
@@ -235,56 +353,36 @@ std::optional<PositionSetError> Engine::set_position(const std::string&         
 	// Drop the old state and create a new one
 	// 古い状態を破棄して新しい状態を作成する
 
-	states = StateListPtr(new std::deque<StateInfo>(1));
-	auto err = pos.set(sfen /*, options["UCI_Chess960"]*/ , &states->back());
+	auto err = pos.set(sfen /*, options["UCI_Chess960"]*/ );
 	if (err.has_value())
 		return err;
 
-#if !STOCKFISH
-    std::vector<Move> moves0;
-#endif
+	// 開始局面を受け付けたら、有効な手を進めるたびに手順も更新する。
+	game_root_sfen = sfen;
+	moves_from_game_root.clear();
 
 	for (const auto& move : moves)
 	{
 		auto m = USIEngine::to_move(pos, move);
 
-		if (m == Move::none())
+		// 投了・宣言勝ちは局面を進める指し手ではない。王手中のnull moveも許さない。
+		if ((!m.is_ok() && m != Move::null()) || (m == Move::null() && pos.checkers()))
 			return PositionSetError("Illegal move: " + move);
 
-		states->emplace_back();
 		if (m == Move::null())
-			pos.do_null_move(states->back());
+		{
+			pos.do_null_move();
+		}
 		else
-			pos.do_move(m, states->back());
+			pos.do_move(m);
 
-#if !STOCKFISH
-		moves0.emplace_back(m);
-#endif
+		moves_from_game_root.emplace_back(m);
 	}
-
-#if !STOCKFISH
-	// 🌈 やねうら王では、ここに保存しておくことになっている。
-    game_root_sfen = sfen;
-	moves_from_game_root = std::move(moves0);
-#endif
 
 	return std::nullopt;
 }
 
 
-#if 0
-void Engine::usinewgame()
-{
-	wait_for_search_finished();
-
-	//tt.clear(threads);
-	threads.clear();
-
-	// @TODO wont work with multiple instances
-	//Tablebases::init(options["SyzygyPath"]);  // Free mapped files
-	// 📌 将棋ではTablebasesは用いない。
-}
-#endif
 
 void Engine::isready()
 {
@@ -294,35 +392,51 @@ void Engine::isready()
 	sync_cout << "readyok" << sync_endl;
 }
 
+#endif // !STOCKFISH
+
 std::variant<u64, PositionSetError>
-Engine::perft(const std::string& fen, Depth depth /*, bool isChess960 */) {
+#if STOCKFISH
+Engine::perft(const std::string& fen, Depth depth, bool isChess960) {
+#else
+Engine::perft(const std::string& fen, Depth depth) {
+#endif
 	verify_network();
 
-	return Benchmark::perft(fen, depth /*, isChess960 */);
+#if STOCKFISH
+    return Benchmark::perft(fen, depth, isChess960);
+#else
+	return Benchmark::perft(fen, depth);
+#endif
 }
 
 
+#if STOCKFISH
 void Engine::go(Search::LimitsType& limits) {
-	ASSERT_LV3(limits.perft == 0);
-	//verify_network();
+    assert(limits.perft == 0);
+    verify_network();
 
-	threads.start_thinking(options, pos, states, limits);
+    threads.start_thinking(options, pos, limits);
 }
+#endif // STOCKFISH
 
+#if STOCKFISH
 void Engine::stop() { threads.stop = true; }
+#else
+void Engine::stop() {}
+#endif
 
 void Engine::search_clear() {
-#if STOCKFISH
     wait_for_search_finished();
 
+#if STOCKFISH
     tt.clear(threads);
     threads.clear();
 
     // TODO: does not work with multiple instances
+    // TODO: 複数のインスタンスでは動作しない。
     Tablebases::init(options["SyzygyPath"]);  // Free mapped files
 #else
 	// benchコマンドから内部的に呼び出す。
-    wait_for_search_finished();
     isready();
 #endif
 }
@@ -340,7 +454,11 @@ void Engine::set_on_iter(std::function<void(const Engine::InfoIter&)>&& f) {
 }
 
 void Engine::set_on_bestmove(std::function<void(std::string_view, std::string_view)>&& f) {
+#if STOCKFISH
     updateContext.onBestmove = std::move(f);
+#else
+    bestmoveCallback = std::move(f);
+#endif
 }
 
 void Engine::set_on_start(std::function<void()>&& f) { updateContext.onStart = std::move(f); }
@@ -348,9 +466,60 @@ void Engine::set_on_start(std::function<void()>&& f) { updateContext.onStart = s
 void Engine::set_on_verify_network(std::function<void(std::string_view)>&& f) {
 #if STOCKFISH
     onVerifyNetwork = std::move(f);
+#else
+    // 将棋版のverify_network()は空実装のため、通知先を保存しない。
+    (void) f;
 #endif
-	// TODO : あとで
 }
+
+#if STOCKFISH
+void Engine::wait_for_search_finished() { threads.main_thread()->wait_for_search_finished(); }
+
+std::optional<PositionSetError> Engine::set_position(const std::string&              fen,
+                                                     const std::vector<std::string>& moves) {
+    auto err = pos.set(fen, options["UCI_Chess960"]);
+    if (err.has_value())
+        return err;
+
+    for (const auto& move : moves)
+    {
+        auto m = UCIEngine::to_move(pos, move);
+
+        if (m == Move::none())
+            return PositionSetError("Illegal move: " + move);
+
+        pos.do_move(m);
+    }
+
+    return std::nullopt;
+}
+
+// modifiers
+
+bool Engine::set_numa_config_from_option(const std::string& o) {
+    if (o == "auto" || o == "system")
+        numaContext.set_numa_config(NumaConfig::from_system(DefaultNumaPolicy));
+    else if (o == "hardware")
+        // Don't respect affinity set in the system.
+        // システムで設定されたアフィニティーを考慮しない。
+        numaContext.set_numa_config(NumaConfig::from_system(DefaultNumaPolicy, false));
+    else if (o == "none")
+        numaContext.set_numa_config(NumaConfig{});
+    else
+    {
+        auto parsed = NumaConfig::from_string(o);
+        if (!parsed.has_value())
+            return false;
+        numaContext.set_numa_config(std::move(*parsed));
+    }
+
+    // Force reallocation of threads in case affinities need to change.
+    // アフィニティーの変更に備え、スレッドを再生成する。
+    resize_threads();
+    threads.ensure_network_replicated();
+    return true;
+}
+#endif
 
 #if !STOCKFISH
 void Engine::set_on_update_string(std::function<void(std::string_view)>&& f) {
@@ -358,10 +527,15 @@ void Engine::set_on_update_string(std::function<void(std::string_view)>&& f) {
 }
 
 std::function<void(std::string_view, std::string_view)> Engine::get_on_bestmove() {
-    return updateContext.onBestmove;
+    return bestmoveCallback;
+}
+
+void Engine::set_bestmove_suppressed(bool suppressed) {
+    bestmoveSuppressed.store(suppressed, std::memory_order_release);
 }
 #endif
 
+#if STOCKFISH
 void Engine::resize_threads() {
 
 	// 📌 探索の終了を待つ
@@ -369,48 +543,29 @@ void Engine::resize_threads() {
 
 	// 📌 スレッド数のリサイズ
 
-#if STOCKFISH
     threads.set(numaContext.get_numa_config(), {options, threads, tt, sharedHists, network},
                 updateContext);
-#else
-
-	// 🌈  やねうら王ではここでWorkerFactoryを渡すように変更。
-	//    これにより、生成Worker(Worker派生class)をEngine派生classで選択できる。
-
-	// Engine派生classが"Threads"オプションを用意していない。
-	// Engine派生class側のresize_threads()かThreadPool::set()が直接が呼び出されるべき。
-	if (!options.count("Threads"))
-        return;
-
-	auto worker_factory = [&](Search::SharedState& sharedState, const Search::ThreadIds& ids)
-		{ return make_unique_large_page<Search::Worker>(sharedState, ids); };
-
-    threads.set(numaContext.get_numa_config(),
-                {options, threads, tt, sharedHists /*, network */ }, /* これはSharedState 相当 */
-				updateContext,
-                options["Threads"],
-				worker_factory);
-#endif
 
 	// 📌 置換表の再割り当て。
 
-#if STOCKFISH
 	// Reallocate the hash with the new threadpool size
 	// 新しいスレッドプールのサイズに合わせてハッシュを再割り当てする
 	set_tt_size(options["Hash"]);
 	//  ⇨  EngineがTTを持っているとは限らないので、やねうら王ではこの部分を分離したい。
-#endif
 
 	// 📌 NUMAの設定
 
 	// スレッドの用いる評価関数パラメーターが正しいNUMAに属するようにする
 	threads.ensure_network_replicated();
 }
+#endif // STOCKFISH
 
 void Engine::set_tt_size(usize mb) {
 #if STOCKFISH
 	wait_for_search_finished();
     tt.resize(mb, threads);
+#else
+    (void) mb;
 #endif
     // 🌈 やねうら王ではEngine classはTTを持たない。派生class側で処理する。
 }
@@ -418,14 +573,62 @@ void Engine::set_tt_size(usize mb) {
 void Engine::set_ponderhit(bool b) {
 #if STOCKFISH
 	threads.main_manager()->ponder = b;
+#else
+    (void) b;
 #endif
-    // 🌈 やねうら王ではThreadPool classはmain_managerを持たない。Engine派生class側で処理する。
+    // 🌈 共通Engineは通常探索のThreadPoolを所有しないため、派生class側で処理する。
 }
 
 // network related
+#if STOCKFISH
+void Engine::verify_network() const {
+    const auto file = path_from_utf8(std::string(options["EvalFile"]));
+    network->verify(onVerifyNetwork, networkFile, file);
 
+    auto statuses = network.get_status_and_errors();
+    for (usize i = 0; i < statuses.size(); ++i)
+    {
+        const auto [status, error] = statuses[i];
+        std::string message        = "Network replica " + std::to_string(i + 1) + ": ";
+        if (status == SystemWideSharedConstantAllocationStatus::NoAllocation)
+            message += "No allocation.";
+        else if (status == SystemWideSharedConstantAllocationStatus::LocalMemory)
+            message += "Local memory.";
+        else if (status == SystemWideSharedConstantAllocationStatus::SharedMemory)
+            message += "Shared memory.";
+        else
+            message += "Unknown status.";
 
-// 🚧 工事中 🚧
+        if (error.has_value())
+            message += " " + *error;
+
+        onVerifyNetwork(message);
+    }
+}
+
+std::unique_ptr<Eval::NNUE::Network> Engine::get_default_network() {
+
+    auto network_ = std::make_unique<NN::Network>();
+
+    network_->load(binaryDirectory, std::filesystem::path{}, networkFile);
+
+    return network_;
+}
+
+void Engine::load_network(const std::filesystem::path& file) {
+    network.modify_and_replicate(
+      [this, &file](NN::Network& network_) { network_.load(binaryDirectory, file, networkFile); });
+    threads.clear();
+    threads.ensure_network_replicated();
+}
+
+void Engine::save_network(const std::optional<std::filesystem::path>& file) {
+    NN::Network::export_embedded(file);
+}
+#else
+// やねうら王探索部の評価関数読み込みはYaneuraOuEngine::isready()で行う。
+// 基底Engineのverify_network()とsave_network()は何もしない。
+#endif
 
 
 // utility functions
@@ -433,13 +636,12 @@ void Engine::set_ponderhit(bool b) {
 void Engine::trace_eval() const {
 	// 🌈 やねうら王では、Engine派生classで定義する。
 #if STOCKFISH
-	StateListPtr trace_states(new std::deque<StateInfo>(1));
-    Position     p;
 
-	p.set(pos.fen(), options["UCI_Chess960"], &trace_states->back());
+    std::unique_ptr<Position> p = std::make_unique<Position>();
+    p->set(pos.fen(), options["UCI_Chess960"]);
 
     verify_network();
-	sync_cout << "\n" << Eval::trace(p, *network) << sync_endl;
+	sync_cout << "\n" << Eval::trace(*p, *network) << sync_endl;
 #endif
 }
 
@@ -455,10 +657,37 @@ OptionsMap&       Engine::get_options() { return options; }
 std::string Engine::fen() const { return pos.fen(); }
 #else
 std::string Engine::sfen() const { return pos.sfen(); }
+
+std::optional<std::string> Engine::position_history_as_usi() const {
+    if (game_root_sfen.empty())
+        return std::nullopt;
+
+    std::string command = "position sfen " + game_root_sfen;
+    if (!moves_from_game_root.empty())
+    {
+        command += " moves";
+        for (Move move : moves_from_game_root)
+            command += " " + USIEngine::move(move);
+    }
+    return command;
+}
 #endif
 
-// 盤面を180°回転させる。
-void Engine::flip() { pos.flip(); }
+// 将棋では盤面を180°回転し、駒の先後・手駒・手番を入れ替える。
+std::optional<PositionSetError> Engine::flip() {
+#if STOCKFISH
+    return pos.flip();
+#else
+    auto error = pos.flip();
+    if (!error)
+    {
+        // 反転後は元の指し手履歴を使えないので、現在局面を新しい開始局面にする。
+        game_root_sfen = pos.sfen();
+        moves_from_game_root.clear();
+    }
+    return error;
+#endif // STOCKFISH
+}
 
 // 局面を視覚化した文字列を取得する。
 std::string Engine::visualize() const {
@@ -470,66 +699,75 @@ std::string Engine::visualize() const {
 #if STOCKFISH
 int Engine::get_hashfull(int maxAge) const { return tt.hashfull(maxAge); }
 #else
-int Engine::get_hashfull(int maxAge) const { return 0; }
+int Engine::get_hashfull(int) const { return 0; }
 #endif
 
 std::vector<std::pair<usize, usize>> Engine::get_bound_thread_count_by_numa_node() const {
-	auto                                   counts = threads.get_bound_thread_count_by_numa_node();
-	const NumaConfig& cfg = numaContext.get_numa_config();
-	std::vector<std::pair<usize, usize>> ratios;
-	NumaIndex                              n = 0;
-	for (; n < counts.size(); ++n)
-		ratios.emplace_back(counts[n], cfg.num_cpus_in_numa_node(n));
-	if (!counts.empty())
-		for (; n < cfg.num_numa_nodes(); ++n)
-			ratios.emplace_back(0, cfg.num_cpus_in_numa_node(n));
-	return ratios;
+#if STOCKFISH
+    auto                                 counts = threads.get_bound_thread_count_by_numa_node();
+    const NumaConfig&                    cfg    = numaContext.get_numa_config();
+    std::vector<std::pair<usize, usize>> ratios;
+    NumaIndex                            n = 0;
+    for (; n < counts.size(); ++n)
+        ratios.emplace_back(counts[n], cfg.num_cpus_in_numa_node(n));
+    if (!counts.empty())
+        for (; n < cfg.num_numa_nodes(); ++n)
+            ratios.emplace_back(0, cfg.num_cpus_in_numa_node(n));
+    return ratios;
+#else
+    return {};
+#endif
 }
 
 std::string Engine::get_numa_config_as_string() const {
-	return numaContext.get_numa_config().to_string();
+    return numaContext.get_numa_config().to_string();
 }
 
 std::string Engine::numa_config_information_as_string() const {
-	auto cfgStr = get_numa_config_as_string();
-	return "Available processors: " + cfgStr;
+    auto cfgStr = get_numa_config_as_string();
+    return "Available processors: " + cfgStr;
 }
 
 std::string Engine::thread_binding_information_as_string() const {
-	auto              boundThreadsByNode = get_bound_thread_count_by_numa_node();
-	std::stringstream ss;
-	if (boundThreadsByNode.empty())
-		return ss.str();
+    auto              boundThreadsByNode = get_bound_thread_count_by_numa_node();
+    std::stringstream ss;
+    if (boundThreadsByNode.empty())
+        return ss.str();
 
-	bool isFirst = true;
+    bool isFirst = true;
 
-	for (auto&& [current, total] : boundThreadsByNode)
-	{
-		if (!isFirst)
-			ss << ":";
-		ss << current << "/" << total;
-		isFirst = false;
-	}
+    for (auto&& [current, total] : boundThreadsByNode)
+    {
+        if (!isFirst)
+            ss << ":";
+        ss << current << "/" << total;
+        isFirst = false;
+    }
 
-	return ss.str();
+    return ss.str();
 }
 
 std::string Engine::thread_allocation_information_as_string() const {
-	std::stringstream ss;
+    std::stringstream ss;
 
-	usize threadsSize = threads.size();
-	ss << "Using " << threadsSize << (threadsSize > 1 ? " threads" : " thread");
+#if STOCKFISH
+    usize threadsSize = threads.size();
+#else
+    usize threadsSize = 0;
+#endif
+    ss << "Using " << threadsSize << (threadsSize > 1 ? " threads" : " thread");
 
-	auto boundThreadsByNodeStr = thread_binding_information_as_string();
-	if (boundThreadsByNodeStr.empty())
-		return ss.str();
+    auto boundThreadsByNodeStr = thread_binding_information_as_string();
+    if (boundThreadsByNodeStr.empty())
+        return ss.str();
 
-	ss << " with NUMA node thread binding: ";
-	ss << boundThreadsByNodeStr;
+    ss << " with NUMA node thread binding: ";
+    ss << boundThreadsByNodeStr;
 
-	return ss.str();
+    return ss.str();
 }
 
+#if !STOCKFISH
 // --------------------
 //  やねうら王独自拡張
 // --------------------
@@ -541,31 +779,28 @@ class KeepAliveThread {
    public:
     KeepAliveThread() :
         thread([this] {
-            // スレッドが起動した
-            thread_started.store(true, std::memory_order_release);
-
-            int count = 0;
-            while (!thread_end.load(std::memory_order_acquire))
+            std::unique_lock<std::mutex> lk(mutex);
+            thread_started = true;
+            cv.notify_all();
+            while (!cv.wait_for(lk, std::chrono::seconds(5), [this] { return thread_end; }))
             {
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                if (++count >= 50 /* 5秒 */)
-                {
-                    count = 0;
-                    sync_cout << sync_endl;  // 改行を送信する。
+                sync_cout << sync_endl;  // 改行を送信する。
 
-                    // 定跡の読み込み部などで"info string.."で途中経過を出力する場合、
-                    // sync_cout ～ sync_endlを用いて送信しないと、この改行を送るタイミングとかち合うと
-                    // 変なところで改行されてしまうので注意。
-                }
+                // 定跡の読み込み部などで"info string.."で途中経過を出力する場合、
+                // sync_cout ～ sync_endlを用いて送信しないと、この改行を送るタイミングとかち合うと
+                // 変なところで改行されてしまうので注意。
             }
         }) {
-        // スレッド起動待ち
-        while (!thread_started.load(std::memory_order_acquire))
-            Tools::sleep(100);
+        std::unique_lock<std::mutex> lk(mutex);
+        cv.wait(lk, [this] { return thread_started; });
     }
 
     ~KeepAliveThread() {
-        thread_end.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(mutex);
+            thread_end = true;
+        }
+        cv.notify_all();
         thread.join();
     }
 
@@ -573,10 +808,12 @@ class KeepAliveThread {
     KeepAliveThread& operator=(const KeepAliveThread&) = delete;
 
    private:
+    std::mutex              mutex;
+    std::condition_variable cv;
     // スレッドが起動したことを通知するためのフラグ
-    std::atomic_bool thread_started{false};
+    bool                    thread_started = false;
     // このスコープを抜ける時に立つフラグ(スレッドを停止させる用)
-    std::atomic_bool thread_end{false};
+    bool thread_end = false;
     // 定期的な改行送信用のスレッド。参照するフラグより後に構築する。
     std::thread thread;
 };
@@ -608,53 +845,7 @@ void Engine::run_heavy_job(std::function<void()> job) {
     job();
 }
 
-// ----------------------------------------------
-// 📌 Engineのentry pointを登録しておく仕組み 📌
-// ----------------------------------------------
-
-using EngineEntry = std::tuple<std::function<void()>, std::string, int>;
-
-// エンジンの共通の登録先
-// 📝 static EngineFuncRegister reg_a(engine_main_a, 1); のようにしてengine_main_a()を登録する。
-//     USER_ENGINEであるuser-engine.cpp を参考にすること。
-static std::vector<EngineEntry>& engineFuncs() {
-	// 💡 関数のなかのstatic変数は最初に呼び出された時に初期化されることが保証されている。
-	//     なので、初期化順の問題は発生しない。
-	static std::vector<EngineEntry> funcs;
-	return funcs;
-}
-
-// エンジンの登録用のヘルパー
-EngineFuncRegister::EngineFuncRegister(std::function<void()> f, const std::string& engine_name, int priority)
-{
-	engineFuncs().push_back({ f , engine_name, priority });
-}
-
-// EngineFuncRegisterで登録されたEngineのうち、priorityの一番高いエンジンを起動する。
-void run_engine_entry()
-{
-	auto& v = engineFuncs();
-	// priorityの最大
-	EngineEntry* m = nullptr;
-	for (auto& entry : v)
-	{
-		//sync_cout << "info string engine name = " << std::get<1>(entry) << ", priority = " << std::get<2>(entry) << sync_endl;
-		if (!m || std::get<2>(*m) < std::get<2>(entry))
-		{
-			m = &entry;
-		}
-	}
-
-	// priority最大のentry pointを開始する。
-	if (m == nullptr) {
-		sync_cout << "Error: no engine entry point." << sync_endl;
-		Tools::exit();
-	}
-	else {
-		//sync_cout << "info string startup engine = " << std::get<1>(*m) << sync_endl;
-		std::get<0>(*m)(); // このエンジンを実行
-	}
-}
+#endif // !STOCKFISH
 
 
 } // namespace YaneuraOu

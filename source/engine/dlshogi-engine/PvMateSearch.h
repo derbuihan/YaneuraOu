@@ -4,6 +4,7 @@
 #include "../../config.h"
 #if defined(YANEURAOU_ENGINE_DEEP)
 
+#include <atomic>
 #include <mutex>
 
 #include <condition_variable>
@@ -24,11 +25,11 @@ namespace dlshogi {
 		// nodes : 最大探索ノード数
 		PvMateSearcher(const int nodes, DlshogiSearcher* dl_searcher);
 
-		PvMateSearcher(PvMateSearcher&& o) noexcept :
-			th(o.th), dfpn(std::move(o.dfpn)), dl_searcher(o.dl_searcher), nodes_limit(o.nodes_limit),
-			ready_th(o.ready_th), term_th(o.term_th)
-		{} // 未使用
-		// ⇨　エンジンオプションの PV_Mate_Search_Threads を途中で変更しない限りは…。
+		// スレッドがこのオブジェクトを参照するため、移動できない。
+		PvMateSearcher(const PvMateSearcher&) = delete;
+		PvMateSearcher& operator=(const PvMateSearcher&) = delete;
+		PvMateSearcher(PvMateSearcher&&) = delete;
+		PvMateSearcher& operator=(PvMateSearcher&&) = delete;
 
 		// コンストラクタで渡されたnodesを返す。
 		int get_nodes_limit() const { return nodes_limit;  }
@@ -72,7 +73,7 @@ namespace dlshogi {
 		int nodes_limit;
 
 		// 停止フラグ
-		std::atomic<bool> stop;
+		std::atomic<bool> stop{false};
 
 		// globalにアクセスすると行儀悪いので..
 		DlshogiSearcher* dl_searcher;
@@ -89,7 +90,7 @@ namespace dlshogi {
 
 		// --- スレッドプール用
 
-		// ⇓⇓の２つのboolフラグにアクセスする時のmutex。
+		// ready_thと待機中のスレッド通知を保護するmutex。
 		std::mutex mtx_th;
 		// poolしているthreadをwaitするために使う。
 		std::condition_variable cond_th;
@@ -98,7 +99,7 @@ namespace dlshogi {
 		bool ready_th;
 
 		// poolしていたthreadを本当に終了させるかのフラグ。
-		bool term_th;
+		std::atomic<bool> term_th{false};
 	};
 
 } // namespace dlshogi

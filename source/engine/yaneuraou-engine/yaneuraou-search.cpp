@@ -25,7 +25,7 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <iostream>
-#include <list>
+#include <memory>
 #include <ratio>
 #include <string>
 #include <utility>
@@ -36,13 +36,12 @@
 #include "../../misc.h"
 #include "../../movegen.h"
 #include "../../movepick.h"
-
-#if STOCKFISH
-#include "nnue/network.h"
-#include "nnue/nnue_accumulator.h"
-// TODO : やねうら王側も同じ構造にすべきか？
-#endif
+#include "../../nnue/network.h"
+#include "../../nnue/nnue_accumulator.h"
 #include "../../position.h"
+#if STOCKFISH
+#include "../../syzygy/tbprobe.h"
+#endif
 #include "../../thread.h"
 #include "../../timeman.h"
 #include "../../tt.h"
@@ -52,17 +51,22 @@
 
 #if !STOCKFISH
 // やねうら王独自の処理で使用する標準ヘッダー。
-#include <cstring>  // memset()
-#include <fstream>
-#include <iomanip>
-#include <sstream>
 
-#include "yaneuraou-search.h"
+#include "search_tuning.h"
 #include "../../book/book.h"
 #include "../../extra/tools.h"
+#if defined(ENABLE_SEARCH_TREE_SAMPLING)
+#include "../../extra/sfen_packer.h"
+#include <cerrno>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <mutex>
+#include <vector>
+#endif // defined(ENABLE_SEARCH_TREE_SAMPLING)
 #include "../../mate/mate.h"
-#if defined(EVAL_SFNN) && defined(ENABLE_NUMA_NETWORK_REPLICATION)
-#include "../../eval/nnue/evaluate_nnue.h"
+#if defined(USE_ROOT_DFPN)
+#include "../../mate/gps_dfpn/parallel_engine_solver.h"
 #endif
 
 namespace YaneuraOu {
@@ -70,29 +74,164 @@ namespace YaneuraOu {
 using namespace Search;
 using namespace Eval;  // Eval::PieceValue
 
-// -------------------
-// 🌈 やねうら王独自追加
-// -------------------
-
-// 🌈 tune.pyによって自動的にTUNEする変数宣言がここ以下に追加される。
-// 📝 tune.pyとは、パラメーター自動調整フレームワークのスクリプトである。
-//     https://github.com/yaneurao/YaneuraOu-ScriptCollection/tree/main/SPSA
-//                            %%TUNE_DECLARATION%%
-
-
-#if defined(EVAL_SFNN) && defined(ENABLE_NUMA_NETWORK_REPLICATION)
-YaneuraOuEngine::YaneuraOuEngine() : manager(updateContext) {
-    Eval::NNUE::set_network_numa_context(numaContext);
+#if defined(ENABLE_SEARCH_TREE_SAMPLING)
+namespace {
+// 各探索スレッドのレコードをまとめて追記する。追記単位のみロックする。
+std::mutex sampleWriteMutex;
+class SearchTreeSampler {
+ public:
+    SearchTreeSampler(const OptionsMap& options, usize threadIndex, bool report) :
+        path(std::string(options["SearchTreeSampleFile"])),
+        rng(u64(std::chrono::steady_clock::now().time_since_epoch().count())
+            ^ ((u64(threadIndex) + 1) * 0x9e3779b97f4a7c15ULL)) {
+        const std::string text = options["SearchTreeSampleRate"];
+        char* end = nullptr;
+        errno = 0;
+        rate = std::strtod(text.c_str(), &end);
+        // -ffast-mathでもNaN/Infを確実に拒否する。
+        u64 rateBits;
+        static_assert(sizeof(rateBits) == sizeof(rate));
+        std::memcpy(&rateBits, &rate, sizeof(rate));
+        const bool nonFinite = (rateBits & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL;
+        if (text.empty() || end == text.c_str() || *end || errno == ERANGE
+            || nonFinite || rate < 0.0 || rate > 1.0) {
+            if (report)
+                sync_cout << "info string invalid SearchTreeSampleRate (expected 0.0 to 1.0)" << sync_endl;
+            rate = 0;
+        }
+        if (rate > 0 && !path.empty()) {
+            std::lock_guard<std::mutex> lock(sampleWriteMutex);
+            std::ofstream out(path, std::ios::binary | std::ios::app);
+            if (!out) {
+                if (report)
+                    sync_cout << "info string cannot open SearchTreeSampleFile: " << path << sync_endl;
+                rate = 0;
+            }
+        }
+        buffer.reserve(256);
+    }
+    ~SearchTreeSampler() { flush(); }
+    void sample(const Position& pos, Value value) {
+        if (rate <= 0 || path.empty()) return;
+        rng += 0x9e3779b97f4a7c15ULL;
+        u64 z = rng;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        z ^= z >> 31;
+        if (double(z >> 11) * (1.0 / 9007199254740992.0) >= rate) return;
+        PsvRecord record{};
+        pos.sfen_pack(record.sfen);
+        record.score = s16(std::clamp(int(value), int((std::numeric_limits<s16>::min)()),
+                                               int((std::numeric_limits<s16>::max)())));
+        record.move = 0; // MOVE_NONE: この局面の探索結果ではない。
+        record.gamePly = u16(std::clamp(pos.game_ply(), 0, int((std::numeric_limits<u16>::max)())));
+        record.game_result = 0; // 対局結果は不明。PSV互換のため引き分け値を用いる。
+        buffer.push_back(record);
+        if (buffer.size() == 256) flush();
+    }
+ private:
+    void flush() {
+        if (buffer.empty()) return;
+        std::lock_guard<std::mutex> lock(sampleWriteMutex);
+        std::ofstream out(path, std::ios::binary | std::ios::app);
+        if (out) {
+            out.write(reinterpret_cast<const char*>(buffer.data()), std::streamsize(buffer.size() * sizeof(PsvRecord)));
+            out.close();
+        }
+        if (!out) {
+            sync_cout << "info string failed to write SearchTreeSampleFile: " << path << sync_endl;
+            rate = 0;
+        }
+        buffer.clear();
+    }
+    std::string path;
+    double rate = 0;
+    u64 rng;
+    std::vector<PsvRecord> buffer;
+};
+thread_local SearchTreeSampler* activeTreeSampler = nullptr;
+struct SearchTreeSampleScope {
+    SearchTreeSampler sampler;
+    SearchTreeSampler* previous;
+    SearchTreeSampleScope(const OptionsMap& options, usize threadIndex, bool report) :
+        sampler(options, threadIndex, report), previous(activeTreeSampler) { activeTreeSampler = &sampler; }
+    ~SearchTreeSampleScope() { activeTreeSampler = previous; }
+};
 }
+#endif // defined(ENABLE_SEARCH_TREE_SAMPLING)
 
-YaneuraOuEngine::~YaneuraOuEngine() {
-    wait_for_search_finished();
-    Eval::NNUE::release_network_numa_context(numaContext);
+#if defined(USE_ROOT_DFPN)
+namespace Search {
+class RootDfpn {
+   public:
+    explicit RootDfpn(int mb) : hashMb(mb) { solver.alloc(mb); }
+
+    const int hashMb;
+    Mate::GpsDfpn::ParallelPositionEngineSolver solver;
+
+    bool prepare(ThreadPool& pool) {
+        // 各ワーカーは根のコピーで探索する。通常探索の局面・履歴・TTは変更しない。
+        solver.set_parallel_executor(pool.size(), [&pool](usize n, const Mate::GpsDfpn::PositionParallelTask& task) {
+            for (usize i = 1; i < n; ++i)
+                pool.run_on_thread(i, [&, i] { task(i); });
+            task(0);
+            pool.wait_for_search_finished();
+        });
+        return solver.prepare_storage() && solver.prepare_workers();
+    }
+
+    std::vector<Move> probe(ThreadPool& pool, const Position& pos, int maxPly, TimePoint budget) {
+        if (budget <= 0 || pool.stop || pos.square<KING>(~pos.side_to_move()) == SQ_NB)
+            return {};
+
+        Mate::Dfpn::MateConfig config;
+        config.history = Mate::Dfpn::MateHistoryPolicy::FromRoot;
+        config.max_time_ms = budget;
+        config.max_game_ply = maxPly < 100000 ? maxPly : 0;
+        solver.set_config(config);
+        solver.dfpn_stop(false);
+        const auto move = solver.mate_dfpn_timed(pos, &pool.stop);
+        if (!move.is_ok() || pool.stop) return {};
+        return solver.get_pv();
+    }
+};
+
+void SearchOptions::prepare_root_dfpn(const OptionsMap& options, ThreadPool& pool) {
+    const int mb = int(options["RootDfpnHash"]);
+    if (!int(options["RootDfpnTime"]))
+        rootDfpn.reset();
+    else if (!rootDfpn || rootDfpn->hashMb != mb)
+    {
+        rootDfpn.reset();
+        rootDfpn = std::make_shared<RootDfpn>(mb);
+    }
+    if (rootDfpn && !rootDfpn->prepare(pool))
+    {
+        rootDfpn.reset();
+        sync_cout << "info string RootDfpn allocation failed" << sync_endl;
+    }
 }
+} // namespace Search
 #endif
+
+SearchOptions::SearchOptions() {
+    max_moves_to_draw        = 100000;
+    pv_interval              = 300;
+    consideration_mode       = false;
+    output_fail_lh_pv        = true;
+    generate_all_legal_moves = false;
+    enteringKingRule         = EKR_27_POINT;
+    lastPvInfoTime           = 0;
+    computed_pv_interval     = 0;
+}
 
 // この構造体メンバーに対応するエンジンオプションを生やす
 void SearchOptions::add_options(OptionsMap& options) {
+#if defined(USE_ROOT_DFPN)
+    // 時間はms。0なら無効。表の容量はUSI_Hashとは別枠のMiB。
+    options.add("RootDfpnTime", Option(0, 0, 60000));
+    options.add("RootDfpnHash", Option(64, 1, 2048));
+#endif
     // 引き分けまでの最大手数。256手ルールのときに256を設定すると良い。0なら無制限。
     /*
 		📓 0が設定されていたら、引き分けなしだから100000が代入されることになっている。
@@ -137,7 +276,7 @@ void SearchOptions::add_options(OptionsMap& options) {
 
     // fail low/highのときにPVを出力するかどうか。
     options.add("OutputFailLHPV", Option(true, [&](const Option& o) {
-                    outout_fail_lh_pv = o;
+                    output_fail_lh_pv = o;
                     return std::nullopt;
                 }));
 
@@ -156,515 +295,38 @@ void SearchOptions::add_options(OptionsMap& options) {
 }
 
 
-void SearchManager::pre_start_searching(YaneuraOuWorker& worker) {
-    // 🤔 StockfishのThreadPool::start_thinking()にあった以下の初期化をこちらに移動させた。
-
-    stopOnPonderhit /* = stop */ = false;
-    ponder                                       = worker.limits.ponderMode;
-    increaseDepth                                = true;
-}
-
-// 思考エンジンの追加オプションを設定する。
-// 💡 Stockfishでは、Engine::Engine()で行っている。
-void YaneuraOuEngine::add_options() {
-
-    // Threads/NumaPolicy/USI_Hashは、設定ファイルを読み終えたisready()で反映する。
-    deferResourceOptions = true;
-
-	// 📌 基本設定(base classのadd_options()を呼び出してやる)
-
-	Engine::add_options();
-
-	// 📌 この探索部が用いるオプションの追加。
-
-#if STOCKFISH
-    options.add(  //
-        "USI_Hash", Option(16, 1, MaxHashMB, [this](const Option& o) {
-            set_tt_size(o);
-            return std::nullopt;
-        }));
-#else
-	// 🌈 やねうら王では、default値を1024に変更。
-    // 設定時には確保しない。Threadsなどの指定順による一時的な大容量確保を避ける。
-    options.add(  //
-        "USI_Hash", Option(1024, 1, MaxHashMB));
-#endif
-
-	// その局面での上位N個の候補手を調べる機能
-    // ⇨　これMAX_MOVESで十分。
-    options.add("MultiPV", Option(1, 1, MAX_MOVES));
-
-    options.add("DrawValueBlack", Option(-2, -30000, 30000));
-    options.add("DrawValueWhite", Option(-2, -30000, 30000));
-
-    // 投了スコア
-    options.add("ResignValue", Option(99999, 0, 99999));
-
-	// 📌 SearchOptionsが用いるオプションの追加
-
-	manager.search_options.add_options(options);
-
-	// 📌 TimeManagementが用いるオプションの追加
-
-    manager.tm.add_options(options);
-
-	// 📌 定跡が用いるオプションの追加
-
-    book.add_options(options);
-
-    // 💡  以下の設定のうち、"isready"のタイミングでoptionsから値を取得するものに関しては
-    //      event handlerは設定しない。
-
-    // 引き分けを受け入れるスコア
-    // 歩を100とする。例えば、この値を -100にすると引き分けの局面は評価値が -100とみなされる。
-
-    // 千日手での引き分けを回避しやすくなるように、デフォルト値を-2。
-    // ちなみに、-2にしてあるのは、
-    //  int draw_value = Options["DrawValueBlack"] * PawnValue / 100; でPawnValueが100より小さいので
-    // 1だと切り捨てられてしまうからである。
-
-    // Stockfishでは"Contempt"というエンジンオプションであったが、先後の区別がつけられないし、
-    // 分かりづらいので変更した。
-
-
-    // 📌 Stockfishにはあるが、やねうら王ではサポートしないオプション
-#if STOCKFISH
-	// 弱くするために調整する。20なら手加減なし。0が最弱。
-	options.add("Skill Level", Option(20, 0, 20));
-
-	options.add("Move Overhead", Option(10, 0, 5000));
-
-	// nodes as timeモード。
-	// ミリ秒あたりのノード数を設定する。goコマンドでbtimeが、ここで設定した値に掛け算されたノード数を探索の上限とする。
-	// 0を指定すればnodes as timeモードではない。
-	// 例) 600knpsのPC動作をシミュレートするならば600を指定する。
-	// 📝 やねうら王では、この機能、サポートしないことにする。GUIがどうせサポートしていないので…。
-	options.add("nodestime", Option(0, 0, 10000));
-
-	options.add("UCI_Chess960", Option(false));
-
-	options.add("UCI_LimitStrength", Option(false));
-
-	// Eloレーティングを指定して棋力調整するためのエンジンオプション。
-	options.add("UCI_Elo",
-		Option(Stockfish::Search::Skill::LowestElo, Stockfish::Search::Skill::LowestElo,
-			Stockfish::Search::Skill::HighestElo));
-
-	options.add("UCI_ShowWDL", Option(false));
-
-	// 💡 Syzygyとは、終盤のTablebases関連。将棋では使えない。
-
-	options.add(  //
-		"SyzygyPath", Option("", [](const Option& o) {
-			Tablebases::init(o);
-			return std::nullopt;
-			}));
-
-	options.add("SyzygyProbeDepth", Option(1, 1, 100));
-
-	options.add("Syzygy50MoveRule", Option(true));
-
-	options.add("SyzygyProbeLimit", Option(7, 0, 7));
-
-#endif
-
-	// 🌈 tune.pyによってここ以下に自動的にエンジンオプションが追加される。
-	//                      %%TUNE_OPTIONS%%
-
-
-	// もしTUNE()マクロで新たにパラメーターを追加したなら、それを反映させる。
-	Tune::init(options);
-}
-
-// "isready"のタイミングでの初期化処理。
-void YaneuraOuEngine::isready() {
-
-    wait_for_search_finished();
-    if (pendingNumaConfig)
-    {
-        hashNeedsReallocation = true;
-        numaContext.set_numa_config(std::move(*pendingNumaConfig));
-        pendingNumaConfig.reset();
-    }
-
-	// 🌈 やねうら王独自オプションの内容を設定などに反映させる。
-
-#if defined(USE_CLASSIC_EVAL) || defined(EVAL_SFNN)
-    // 📌 評価関数のパラメーターを読み込む。
-    //     評価関数パラメーターの読み込み処理が必要。
-    Engine::run_heavy_job([] { Eval::load_eval(); });
-
-    // 初期化タイミングがなかったので、
-    // このタイミングで平手の局面に初期化しておく。
-    // 💡 これをしておかないとデバッグの時に、"isready"のあと
-    //     "position"コマンドを送信しないと局面が不正で落ちて面倒。
-    states = StateListPtr(new std::deque<StateInfo>(1));
-    pos.set(StartSFEN, &states->back());
-#endif
-
-	// 📌 基本設定(base classのisready()を呼び出してやる)
-	//Engine::isready();
-	// 🤔 ttのclearに先立ち、ThreadPoolがスレッドを用意してくれていないといけない。
-
-	// エンジン設定のスレッド数を反映させる。
-    resize_threads();
-
-	// 置換表のclear
-	tt.clear(threads);
-
-	// StockfishのThreadPool::clear()にあったコード。
-	clear();
-
-	// 定跡の読み込み
-    book.read_book();
-
-	// 🌈 tune.pyによってここ以下に自動的にエンジンオプションが追加される。
-    //                      %%TUNE_ISREADY%%
-
-
-    sync_cout << "readyok" << sync_endl;
-}
-
-// StockfishのThreadPool::clear()にあったもの。
-// 📝 isready()から呼び出される。対局開始時に実行される。
-void YaneuraOuEngine::clear()
-{
-    // 🤔 以下の初期化は、StockfishのThreadPool::clear()にあったもの。
-    //     やねうら王では、これはEngine派生classで行う。
-
-    // These two affect the time taken on the first move of a game:
-    // これら2つは、ゲームの最初の手にかかる時間に影響する。
-
-    main_manager()->bestPreviousAverageScore = VALUE_INFINITE;
-    main_manager()->previousTimeReduction    = 0.85;
-
-    main_manager()->callsCnt          = 0;
-    main_manager()->bestPreviousScore = VALUE_INFINITE;
-#if STOCKFISH
-    main_manager()->originalTimeAdjust = -1;
-#else
-    main_manager()->lastGamePly = 0;
-#endif
-    main_manager()->tm.clear();
-}
-
-
-// 🌈 "ponderhit"に対する処理。
-void YaneuraOuEngine::set_ponderhit(bool b) {
-
-	// 📝 ponderhitしたので、やねうら王では、
-    //     現在時刻をtimer classに保存しておく必要がある。
-	// 💡 ponderフラグを変更する前にこちらを先に実行しないと
-	//     ponderフラグを見てponderhitTimeを参照して間違った計算をしてしまう。
-    manager.tm.ponderhitTime = now();
-
-	manager.ponder           = b;
-}
-
-// スレッド数を反映させる関数
-void YaneuraOuEngine::resize_threads() {
-    // 💡 Engine::resize_threads()を参考に書く。
-
-    // 📌 探索の終了を待つ
-    threads.wait_for_search_finished();
-
-    hashNeedsReallocation |= threads.size() != usize(options["Threads"]);
-
-    // Reductions lookup table indexed by depth or move number.
-    // 深さまたは指し手番号を添字にするreductionsの参照表。
-    // 全Workerで1つの表を共有する。SPSAの係数変更を反映するため、
-    // 探索終了を待ってからWorker生成前に再構築する。別Engineの表とは共有しない。
-    for (usize i = 1; i < reductions.size(); ++i)
-        reductions[i] = int(2763 / 128.0 * std::log(i));
-
-
-    // 📌 スレッド数のリサイズ
-
-    auto worker_factory = [&](SharedState& sharedState, const ThreadIds& ids)
-	{
-
-		auto p = make_unique_large_page<Search::YaneuraOuWorker>(
-			// Workerのコンストラクタが渡して欲しいもの。
-			sharedState,
-			ids,
-			// 追加でYaneuraOuEngineからもらいたいもの
-			*this
-		);
-
-		return LargePagePtr<Worker>(p.release());  // Worker* に upcast
-    };
-
-    threads.set(numaContext.get_numa_config(), {options, threads, tt, sharedHists
-#if STOCKFISH
-                                                , network
-#endif
-                                               },
-                updateContext , options["Threads"], worker_factory);
-
-	// 置換表の割り当て
-	set_tt_size(options["USI_Hash"]);
- 
-    // 📌 NUMAの設定
-
-    // スレッドの用いる評価関数パラメーターが正しいNUMAに属するようにする
-    threads.ensure_network_replicated();
-}
-
-// 置換表の割り当て
-void YaneuraOuEngine::set_tt_size(usize mb){
-	wait_for_search_finished();
-	tt.resize(mb, threads, hashNeedsReallocation);
-    hashNeedsReallocation = false;
-}
-
-// 置換表の使用率を返す。
-// 🌈 やねうら王では派生class側でget_hashfull()を実装する。
-int YaneuraOuEngine::get_hashfull(int maxAge) const
-{
-	return tt.hashfull(maxAge);
-}
-
-// 🌈 qsearch_csvコマンド用。(教師データをqsearchのpv leafに置換するコマンド)
-
-namespace {
-
-constexpr size_t QSEARCH_PSV_CHUNK_RECORDS = 65536;
-
-struct QSearchPsvStats {
-    u64 records       = 0;
-    u64 replaced      = 0;
-    u64 decodeErrors  = 0;
-    u64 illegalPv     = 0;
-    u64 maxLeafPly    = 0;
-
-    void merge(const QSearchPsvStats& rhs) {
-        records      += rhs.records;
-        replaced     += rhs.replaced;
-        decodeErrors += rhs.decodeErrors;
-        illegalPv    += rhs.illegalPv;
-        maxLeafPly    = std::max(maxLeafPly, rhs.maxLeafPly);
-    }
-};
-
-// PsvRecord 1件に対して qsearch<PV>() を実行し、
-// 得られたPVを実際に進めたleaf nodeの局面でrecord.sfenを置換する。
-// score/game_resultはPSVの規約に合わせて、leaf側の手番視点になるよう必要なら符号反転する。
-bool qsearch_psv_record(YaneuraOuWorker& worker, PsvRecord& record, QSearchPsvStats& stats) {
-    ++stats.records;
-
-    Position  pos;
-    StateInfo si;
-
-    if (pos.set_from_packed_sfen(record.sfen, &si, false, record.gamePly).is_not_ok())
-    {
-        ++stats.decodeErrors;
-        return false;
-    }
-
-    PVMoves pv;
-    worker.qsearch_pv(pos, pv);
-
-    if (pv.empty())
+// -------------------
+// 🌈 やねうら王独自追加
+// -------------------
+
+// 🌈 tune.pyによって自動的にTUNEする変数宣言がここ以下に追加される。
+// 📝 tune.pyとは、パラメーター自動調整フレームワークのスクリプトである。
+//     https://github.com/yaneurao/YaneuraOu-ScriptCollection/tree/main/SPSA
+//                            %%TUNE_DECLARATION%%
+
+
+// SPSA生成コードは探索側の調整変数と同じ翻訳単位に置く。
+namespace Search {
+
+void register_tuning_options() {
+    // Tuneの登録先はプロセス共通。Engineを作り直しても重複登録しない。
+    static const bool registered = [] {
+        // %%TUNE_OPTIONS%%
         return true;
-
-    std::vector<StateInfo> states(pv.size());
-    size_t                 leafPly = 0;
-
-    for (Move move : pv)
-    {
-        if (!move.is_ok() || !(pos.pseudo_legal_s<true>(move) && pos.legal(move)))
-        {
-            ++stats.illegalPv;
-            return false;
-        }
-
-        pos.do_move(move, states[leafPly]);
-        ++leafPly;
-    }
-
-    pos.sfen_pack(record.sfen);
-
-    const int gamePly = pos.game_ply();
-    record.gamePly =
-      static_cast<u16>(std::min(gamePly, int((std::numeric_limits<u16>::max)())));
-
-    // PsvRecordのscore/game_resultは手番側視点なので、
-    // leafまで奇数手進んだ場合は視点を反転する。
-    if (leafPly & 1)
-    {
-        record.score = record.score == (std::numeric_limits<s16>::min)()
-                       ? (std::numeric_limits<s16>::max)()
-                       : s16(-record.score);
-        record.game_result = s8(-record.game_result);
-    }
-
-    // root局面用のbest moveはleaf局面では通常合法でない。
-    record.move = Move16::none().to_u16();
-
-    ++stats.replaced;
-    stats.maxLeafPly = std::max<u64>(stats.maxLeafPly, leafPly);
-    return true;
+    }();
+    (void) registered;
 }
 
-} // namespace
-
-// USI拡張コマンド "qsearch_psv input.psv output.psv [workers]" の実体。
-// .psv(PsvRecord列)をchunk単位で読み込み、各レコードの局面を
-// qsearchのPV leaf nodeに置換して、同じPSV形式でoutputPathへ書き出す。
-// qsearch自体を並列化するのではなく、独立したPSVレコードを既存の探索workerへ分配する。
-bool YaneuraOuEngine::qsearch_psv(const std::string& inputPath,
-                                  const std::string& outputPath,
-                                  size_t             workerCount,
-                                  std::string&       message) {
-
-    if (inputPath.empty() || outputPath.empty())
-    {
-        message = "usage: qsearch_psv input.psv output.psv [workers]";
-        return false;
-    }
-
-    if (inputPath == outputPath)
-    {
-        message = "input and output path must be different.";
-        return false;
-    }
-
-    wait_for_search_finished();
-
-    if (threads.empty())
-        resize_threads();
-
-    if (threads.empty())
-    {
-        message = "no search worker is available.";
-        return false;
-    }
-
-    if (workerCount == 0)
-        workerCount = threads.num_threads();
-    else if (workerCount > threads.num_threads())
-    {
-        message = "requested workers exceed current Threads option.";
-        return false;
-    }
-
-    std::ifstream input(inputPath, std::ios::binary);
-    if (!input)
-    {
-        message = "failed to open input file: " + inputPath;
-        return false;
-    }
-
-    std::ofstream output(outputPath, std::ios::binary);
-    if (!output)
-    {
-        message = "failed to open output file: " + outputPath;
-        return false;
-    }
-
-    std::vector<PsvRecord> records(QSEARCH_PSV_CHUNK_RECORDS);
-    QSearchPsvStats                 total;
-    u64                             nextProgress = 1000000;
-
-    const auto recordBytes = std::streamsize(sizeof(PsvRecord));
-    const auto chunkBytes  = std::streamsize(records.size() * sizeof(PsvRecord));
-
-    while (true)
-    {
-        input.read(reinterpret_cast<char*>(records.data()), chunkBytes);
-        const std::streamsize bytesRead = input.gcount();
-
-        if (bytesRead == 0)
-            break;
-
-        if ((bytesRead % recordBytes) != 0)
-        {
-            message = "truncated psv record at end of input.";
-            return false;
-        }
-
-        const size_t count = size_t(bytesRead / recordBytes);
-
-        std::atomic<size_t>         nextRecord(0);
-        std::vector<QSearchPsvStats> localStats(workerCount);
-
-        for (size_t threadId = 0; threadId < workerCount; ++threadId)
-        {
-            threads.run_on_thread(threadId, [&, threadId]() {
-                auto* worker =
-                  static_cast<YaneuraOuWorker*>(threads.at(threadId).worker.get());
-
-                while (true)
-                {
-                    const size_t index = nextRecord.fetch_add(1, std::memory_order_relaxed);
-                    if (index >= count)
-                        break;
-
-                    qsearch_psv_record(*worker, records[index], localStats[threadId]);
-                }
-            });
-        }
-
-        for (size_t threadId = 0; threadId < workerCount; ++threadId)
-            threads.wait_on_thread(threadId);
-
-        for (const auto& stats : localStats)
-            total.merge(stats);
-
-        output.write(reinterpret_cast<const char*>(records.data()), bytesRead);
-        if (!output)
-        {
-            message = "failed to write output file: " + outputPath;
-            return false;
-        }
-
-        if (total.records >= nextProgress)
-        {
-            sync_cout << "info string qsearch_psv processed " << total.records << " records"
-                      << sync_endl;
-            nextProgress += 1000000;
-        }
-    }
-
-    if (input.bad())
-    {
-        message = "failed to read input file: " + inputPath;
-        return false;
-    }
-
-    std::ostringstream ss;
-    ss << "qsearch_psv done: records=" << total.records
-       << " replaced=" << total.replaced
-       << " decode_errors=" << total.decodeErrors
-       << " illegal_pv=" << total.illegalPv
-       << " max_leaf_ply=" << total.maxLeafPly
-       << " workers=" << workerCount;
-    message = ss.str();
-    return total.decodeErrors == 0 && total.illegalPv == 0;
+void apply_tuning_values() {
+    // %%TUNE_ISREADY%%
 }
 
-// utility functions
-// 補助関数
-
-void YaneuraOuEngine::trace_eval() const {
-    StateListPtr trace_states(new std::deque<StateInfo>(1));
-    Position     p;
-#if STOCKFISH
-	p.set(pos.fen(), options["UCI_Chess960"], &trace_states->back());
-#else
-    p.set(pos.sfen(),&trace_states->back());
-#endif
-    verify_network();
-
-    //sync_cout << "\n" << Eval::trace(p, *network) << sync_endl;
-	// TODO あとで
+void initialize_reductions(std::array<int, MAX_MOVES>& reductions) {
+    for (usize i = 1; i < reductions.size(); ++i)
+        reductions[i] = int(2872 / 128.0 * std::log(i));
 }
 
-// 現在の局面の評価値を出力する。
-Value YaneuraOuEngine::evaluate() const {
-	verify_network();
-    return Eval::evaluate(pos); // cpに変換するか？まあいいか…。
-}
+} // namespace Search
 
 } // namespace YaneuraOu
 #endif
@@ -675,21 +337,20 @@ Value YaneuraOuEngine::evaluate() const {
 
 namespace YaneuraOu {
 
-inline int lmr_divisor(int depth) {
-    int d = std::min(depth, 16);
-    return 3000 + 7 * (d - 8) * (d - 8);
+inline int lmr_divisor(int d) {
+    return 2989 + 6 * (d - 9) * (d - 8);
 }
 
 #if STOCKFISH
 // 将棋では、Tablebasesは用いない。
 namespace TB = Tablebases;
 
-void syzygy_extend_pv(const OptionsMap& options,
-	const Search::LimitsType& limits,
-	Stockfish::Position& pos,
-	Stockfish::Search::RootMove& rootMove,
-	Value& v,
-    const usize multiPV);
+void syzygy_extend_pv(const OptionsMap&            options,
+                      const Search::LimitsType&    limits,
+                      Stockfish::Position&         root,
+                      Stockfish::Search::RootMove& rootMove,
+                      Value&                       v,
+                      const usize                  multiPV);
 
 using namespace Search;
 // 💡 冒頭で書いたのでコメントアウト。
@@ -703,7 +364,7 @@ constexpr u64 NODES_LIMIT_OUTPUT = 10'000'000;
 //   探索用の評価値補整
 // -----------------------
 
-// 💡 あるnodeで生成した指し手にbonusを与えるために、そのnodeで生成した指し手を良い順に保存しておく配列のcapacity。
+// 💡 探索順の最初の何手まで、履歴更新用のSearchedListへ記録するかを決める上限。
 constexpr int SEARCHEDLIST_CAPACITY = 32;
 using SearchedList                  = ValueList<Move, SEARCHEDLIST_CAPACITY>;
 
@@ -740,23 +401,25 @@ const std::array<int, MAX_MOVES> reductions = [] {
 // （※スケーラー）最適化された持ち時間よりも短い時間設定で調整された
 // すべてのパラメータについては、より長い持ち時間での検証が必要です。
 
-int correction_value(const YaneuraOuWorker& w, const Position& pos, const Stack* const ss) {
-    const Color us     = pos.side_to_move();
+int correction_value(const Worker& w, const Position& pos, const Stack* const ss) {
     const auto  m      = (ss - 1)->currentMove;
     const auto& shared = w.sharedHistory;
-    const int   pcv    = shared.pawn_correction_entry(pos)[us].pawn;
-    const int   micv   = shared.minor_piece_correction_entry(pos)[us].minor;
-    const int   wnpcv  = shared.nonpawn_correction_entry<WHITE>(pos)[us].nonPawnWhite;
-    const int   bnpcv  = shared.nonpawn_correction_entry<BLACK>(pos)[us].nonPawnBlack;
+#if STOCKFISH
+    const int   pcv    = shared.pawn_correction_entry(pos).pawn[bool(pos.pieces(QUEEN))];
+#else
+    const int   pcv    = shared.pawn_correction_entry(pos).pawn;
+#endif
+    const int   micv   = shared.minor_piece_correction_entry(pos).minor;
+    const int   wnpcv  = shared.nonpawn_correction_entry<WHITE>(pos).nonPawnWhite;
+    const int   bnpcv  = shared.nonpawn_correction_entry<BLACK>(pos).nonPawnBlack;
     const int   cntcv =
       m.is_ok()
-          ? 7885
-              * ((*(ss - 2)->continuationCorrectionHistory)[pos.piece_on(m.to_sq())][m.to_sq()]
-                 + (*(ss - 4)->continuationCorrectionHistory)[pos.piece_on(m.to_sq())][m.to_sq()])
-            + 6307 * (*(ss - 6)->continuationCorrectionHistory)[pos.piece_on(m.to_sq())][m.to_sq()]
-          : 80695;
+          ? 8335 * (*(ss - 2)->continuationCorrectionHistory)[pos.piece_on(m.to_sq())][m.to_sq()]
+            + 8337 * (*(ss - 4)->continuationCorrectionHistory)[pos.piece_on(m.to_sq())][m.to_sq()]
+            + 6237 * (*(ss - 6)->continuationCorrectionHistory)[pos.piece_on(m.to_sq())][m.to_sq()]
+          : 76511;
 
-    return 13806 * pcv + 9512 * micv + 11615 * (wnpcv + bnpcv) + cntcv;
+    return 14120 * pcv + 9650 * micv + 12401 * (wnpcv + bnpcv) + cntcv;
 }
 
 // Add correctionHistory value to raw staticEval and guarantee evaluation
@@ -764,47 +427,49 @@ int correction_value(const YaneuraOuWorker& w, const Position& pos, const Stack*
 // correctionHistory の値を raw staticEval に加え、
 // 評価値がテーブルベースの範囲に入らないことを保証する。
 Value to_corrected_static_eval(const Value v, const int cv) {
-	return std::clamp(v + cv / 131072, VALUE_TB_LOSS_IN_MAX_PLY + 1, VALUE_TB_WIN_IN_MAX_PLY - 1);
+    return std::clamp(v + cv / 131072, VALUE_TB_LOSS_IN_MAX_PLY + 1, VALUE_TB_WIN_IN_MAX_PLY - 1);
 }
 
-void update_correction_history(const Position&          pos,
-                               Stack* const             ss,
-                               Search::YaneuraOuWorker& workerThread,
-                               const int                bonus) {
-    const Move  m  = (ss - 1)->currentMove;
-    const Color us = pos.side_to_move();
+void update_correction_history(const Position& pos,
+                               Stack* const    ss,
+                               Search::Worker& workerThread,
+                               const int       bonus) {
+    const Move m = (ss - 1)->currentMove;
 
-    constexpr int nonPawnWeight = 187;
+    constexpr int nonPawnWeight = 179;
 
     auto&         shared        = workerThread.sharedHistory;
 
-    shared.pawn_correction_entry(pos)[us].pawn << bonus;
-    shared.minor_piece_correction_entry(pos)[us].minor << bonus * 153 / 128;
-    shared.nonpawn_correction_entry<WHITE>(pos)[us].nonPawnWhite << bonus * nonPawnWeight / 128;
-    shared.nonpawn_correction_entry<BLACK>(pos)[us].nonPawnBlack << bonus * nonPawnWeight / 128;
+#if STOCKFISH
+    shared.pawn_correction_entry(pos).pawn[bool(pos.pieces(QUEEN))] << bonus;
+#else
+    shared.pawn_correction_entry(pos).pawn << bonus;
+#endif
+    shared.minor_piece_correction_entry(pos).minor << bonus * 144 / 128;
+    shared.nonpawn_correction_entry<WHITE>(pos).nonPawnWhite << bonus * nonPawnWeight / 128;
+    shared.nonpawn_correction_entry<BLACK>(pos).nonPawnBlack << bonus * nonPawnWeight / 128;
 
     if (m.is_ok())
     {
         const Square to = m.to_sq();
         const Piece  pc = pos.piece_on(to);
-        (*(ss - 2)->continuationCorrectionHistory)[pc][to] << bonus * 126 / 128;
-        (*(ss - 4)->continuationCorrectionHistory)[pc][to] << bonus * 63 / 128;
-        (*(ss - 6)->continuationCorrectionHistory)[pc][to] << bonus * 35 / 128;
+        (*(ss - 2)->continuationCorrectionHistory)[pc][to] << bonus * 124 / 128;
+        (*(ss - 4)->continuationCorrectionHistory)[pc][to] << bonus * 70 / 128;
+        (*(ss - 6)->continuationCorrectionHistory)[pc][to] << bonus * 32 / 128;
     }
 }
 
 
 // Add a small random component to draw evaluations to avoid 3-fold blindness
-// 3回同一局面になる盲点（3-fold blindness）を回避するため、評価を引き分け方向に誘導する小さなランダム成分を追加する
+// 同一局面の反復を見落とす盲点（3-fold blindness）を避けるため、引き分け評価に小さなゆらぎを加える。
 
-// 💡 引き分け時の評価値VALUE_DRAW(0)の代わりに±1の乱数みたいなのを与える。
-//     nodes : 現在の探索node数(乱数のseed代わりに用いる)
+// 💡 VALUE_DRAW(0)を中心に、現在の探索ノード数のbit 1に応じて-1または+1を返す。
+//     乱数ではなく、ノード数から決定される値である。
 
 // 📝 チェスでは、引き分けが0.5勝扱いなので引き分け回避のための工夫がしてあって、
 //     以下のようにvalue_drawに揺らぎを加算することによって探索を固定化しない(同じnodeを
 //     探索しつづけて千日手にしてしまうのを回避)工夫がある。
-//     将棋の場合、普通の千日手と連続王手の千日手と劣等局面による千日手(循環？)とかあるのでこれ導入するのちょっと嫌。
-//     ⇨  TODO : もうちょっとどうにかする。
+//     将棋には通常の千日手のほかに連続王手や優等・劣等による反復もある。
 Value value_draw(usize nodes) { return VALUE_DRAW - 1 + Value(nodes & 0x2); }
 
 Value value_to_tt(Value v, int ply);
@@ -815,23 +480,23 @@ Value value_from_tt(Value v, int ply);
 #endif
 void  update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus);
 void  update_quiet_histories(
-   const Position& pos, Stack* ss, Search::YaneuraOuWorker& workerThread, Move move, int bonus);
+   const Position& pos, Stack* ss, Search::Worker& workerThread, Move move, int bonus);
 
-// 📝 32は、quietsSearched、quietsSearchedの最大数。そのnodeで生成したQUIETS/CAPTURESの指し手を良い順に保持してある。
+// 📝 quietsSearchedとcapturesSearchedには、最初のSEARCHEDLIST_CAPACITY手のうち探索済みでbestMoveに選ばれなかった手を分類して保持する。
 //     bonusを加点するときにこれらの指し手に対して行う。
 //     Stockfish 16ではquietsSearchedの配列サイズが[64]から[32]になった。
 //     将棋ではハズレのquietの指し手が大量にあるので、それがベストとは限らない。
 // 📊 比較したところ、64より32の方がわずかに良かったので、とりあえず32にしておく。(V7.73mとV7.73m2との比較)
 
-void update_all_stats(const Position&          pos,
-                      Stack*                   ss,
-                      Search::YaneuraOuWorker& workerThread,
-                      Move                     bestMove,
-                      Square                   prevSq,
-                      SearchedList&            quietsSearched,
-                      SearchedList&            capturesSearched,
-                      Depth                    depth,
-                      Move                     ttMove);
+void update_all_stats(const Position& pos,
+                      Stack*          ss,
+                      Search::Worker& workerThread,
+                      Move            bestMove,
+                      Square          prevSq,
+                      SearchedList&   quietsSearched,
+                      SearchedList&   capturesSearched,
+                      Depth           depth,
+                      Move            ttMove);
 
 
 // Detect shuffling moves in order to limit search explosions. This code was
@@ -843,7 +508,7 @@ bool is_shuffling(Move move, Stack* const ss, const Position& pos) {
 #if STOCKFISH
     if (pos.capture_stage(move) || pos.rule50_count() < 10)
         return false;
-    if (pos.state()->pliesFromNull < 6 || ss->ply < 20)
+    if (pos.rep_window() < 6 || ss->ply < 20)
         return false;
     return move.from_sq() == (ss - 2)->currentMove.to_sq()
         && (ss - 2)->currentMove.from_sq() == (ss - 4)->currentMove.to_sq();
@@ -852,7 +517,7 @@ bool is_shuffling(Move move, Stack* const ss, const Position& pos) {
     if (pos.capture_stage(move) || move.is_drop())
         return false;
 
-    if (pos.state()->pliesFromNull < 6 || ss->ply < 20)
+    if (pos.rep_window() < 6 || ss->ply < 20)
         return false;
 
     const Move move2 = (ss - 2)->currentMove;
@@ -868,98 +533,85 @@ bool is_shuffling(Move move, Stack* const ss, const Position& pos) {
 
 }  // namespace
 
-// 💡 やねうら王では、Workerを派生させて書くことにしたので、このコードは、派生classであるYaneuraOuWorkerのコンストラクタで書く。
+// 💡 やねうら王では、Workerのコンストラクタで共有状態を初期化する。
+Search::Worker::Worker(SharedState&                   sharedState,
+                       std::unique_ptr<SearchManager> sm,
+                       usize                          threadId,
+                       usize                          numaThreadId,
+                       usize                          numaTotalThreads,
+                       NumaReplicatedAccessToken      token) :
 #if STOCKFISH
-Search::Worker::Worker(SharedState& sharedState,
-	std::unique_ptr<SearchManager> sm,
-	usize                          threadId,
-	usize                          numaThreadId,
-	usize                          numaTotalThreads,
-	NumaReplicatedAccessToken       token) :
+    // Unpack the SharedState struct into member variables
+    // SharedState構造体の内容を各メンバー変数へ展開する。
+    sharedHistory(sharedState.sharedHistories.at(token.get_numa_index())),
+    continuationHistory(sharedHistory.continuationHistory()),
+#endif
+    threadIdx(threadId),
+    numaThreadIdx(numaThreadId),
+    numaTotal(numaTotalThreads),
+    numaAccessToken(token),
+#if STOCKFISH
+    manager(std::move(sm)),
+#endif
+    options(sharedState.options),
+    threads(sharedState.threads),
+    tt(sharedState.tt),
+#if !STOCKFISH
 	// Unpack the SharedState struct into member variables
 	// SharedState構造体の内容を各メンバー変数へ展開する。
-	sharedHistory(sharedState.sharedHistories.at(token.get_numa_index())),
-	continuationHistory(sharedHistory.continuationHistory()),
-	threadIdx(threadId),
-	numaThreadIdx(numaThreadId),
-	numaTotal(numaTotalThreads),
-	numaAccessToken(token),
+    sharedHistory(sharedState.sharedHistories.at(token.get_numa_index())),
+    continuationHistory(sharedHistory.continuationHistory()),
+    reductions(sharedState.reductions),
 	manager(std::move(sm)),
-	options(sharedState.options),
-	threads(sharedState.threads),
-	tt(sharedState.tt),
-	network(sharedState.network),
-	refreshTable(network[token]) {
-	clear();
+#endif // !STOCKFISH
+    network(sharedState.network),
+#if STOCKFISH
+    refreshTable(network[token]) {
+    clear();
 }
 #else
-
-Search::YaneuraOuWorker::YaneuraOuWorker(SharedState& sharedState,
-#if STOCKFISH
-                                         std::unique_ptr<SearchManager>,
-                                         usize                    threadIdx,
-                                         usize                    numaThreadIdx,
-                                         usize                    numaTotal,
-                                         NumaReplicatedAccessToken token,
-#else
-                                         const ThreadIds& ids,
-#endif
-										 YaneuraOuEngine&          engine) :
-	// Unpack the SharedState struct into member variables
-	// SharedState構造体の内容を各メンバー変数へ展開する。
-    sharedHistory(sharedState.sharedHistories.at(ids.numaAccessToken.get_numa_index())),
-    continuationHistory(sharedHistory.continuationHistory()),
-    reductions(engine.reductions),
-	// 残りは基底classであるSearch::Workerのほうでunpackする。
-	Search::Worker(sharedState, ids),
-	engine(engine),
-	manager(engine.manager)
+	book(sharedState.book),
+    searchOptions(sharedState.searchOptions)
 {
 
-    //clear();
-
-	// 🤔 ThreadPool::resize_thread()→ThreadPool::set()でThreadPool::clear()が呼び出されて、
-	//     そのなかでWorker::clear()が呼び出されるから、ここで呼び出す必要はないと思う。
+    // Worker生成後、ThreadPool::set()からThreadPool::clear()、Thread::clear_worker()を経て
+    // Worker::clear()が呼ばれるため、ここでは重複して初期化しない。
 }
 #endif
 
-void Search::YaneuraOuWorker::ensure_network_replicated() {
-#if STOCKFISH
+void Search::Worker::ensure_network_replicated() {
     // Access once to force lazy initialization, avoiding initialization during search
     // 遅延初期化を一度だけ実行し、探索中に初期化が起きるのを避ける。
-    (void) (network[numaAccessToken]);
-#elif defined(EVAL_SFNN) && defined(ENABLE_NUMA_NETWORK_REPLICATION)
-    // Options can resize threads before the first isready loads the weights.
-    // 初回isreadyで重みを読む前にも、オプション変更によってスレッドが作り直される。
-    if (Eval::NNUE::shared_networks)
-        (void) Eval::NNUE::networks(numaAccessToken);
-#endif
+    (void) network[numaAccessToken];
 }
 
 #if !STOCKFISH
-void Search::YaneuraOuWorker::pre_start_searching() {
+void Search::Worker::pre_start_searching() {
 
-	if (is_mainthread())
-        // 🌈 Stockfishでthread.cppにあった初期化の一部はSearchManager::pre_start_searching()に移動させた。
-        main_manager()->pre_start_searching(*this);
+    if (is_mainthread())
+    {
+        auto& mainManager = *main_manager();
 
-    // 📝 StockfishではThreadPool::start_thinking()で行っているが、
-    //     やねうら王では、派生classのpre_start_thinking()以降で行う。
-    nmpMinPly       = 0;
-    seekMate        = false;
-    bestMoveChanges = 0;
-    rootDepth = 0;
+        // goの準備完了を待ってからUSI側がponderhitを受け付けるため、時間管理もここで初期化する。
+        // 探索開始後に初期化すると、先に受信したponderhitの時刻を上書きしてしまう。
+        mainManager.tm.init(limits, rootPos.side_to_move(), rootPos.game_ply(), options,
+                            searchOptions.max_moves_to_draw);
+    }
+
+    // 詰み探索向けの枝刈り緩和は各探索の開始時に解除する。
+    seekMate = false;
 
     // 各WorkerのPosition::set_ekr()を呼び出して入玉ルールを反映させる必要がある。
-    auto& search_options = main_manager()->search_options;
+    auto& search_options = searchOptions;
     rootPos.set_ekr(search_options.enteringKingRule);
+    rootPos.set_generate_all_legal_moves(search_options.generate_all_legal_moves);
 
 	// 🌈 入玉宣言ができるならrootMovesに追加する。
 	//    これは、main threadでだけ行えば良い。(main threadに属するWorkerのrootMovesにさえ追加されていれば良いので)
 	if (is_mainthread())
     {
         // 🌈  宣言勝ちできるなら、rootMovesに追加する。
-		// ⚠  ↑のset_erk()をしたあとでないとPosition::DeclarationWin()が正常に機能しない。
+		// ⚠  ↑のset_ekr()をしたあとでないとPosition::DeclarationWin()が正常に機能しない。
         auto bestMove = rootPos.DeclarationWin();
         if (bestMove != Move::none())
         {
@@ -976,17 +628,13 @@ void Search::YaneuraOuWorker::pre_start_searching() {
 }
 #endif
 
-void Search::YaneuraOuWorker::start_searching() {
-#if STOCKFISH
+void Search::Worker::start_searching() {
+
+#if defined(ENABLE_SEARCH_TREE_SAMPLING) && !STOCKFISH
+    SearchTreeSampleScope sampleScope(options, threadIdx, is_mainthread());
+#endif // defined(ENABLE_SEARCH_TREE_SAMPLING) && !STOCKFISH
+
     accumulatorStack.reset();
-#else
-#if defined(EVAL_SFNN)
-	// やねうら王側、SFNNのときだけこの初期化が必要。
-    // 探索の初回evaluate()では局面の差分更新ができないので
-    // accumulatorの初回フラグをセットする。
-    accumulatorStack.reset();
-#endif
-#endif
 
     // Non-main threads go directly to iterative_deepening()
     // メインスレッド以外は直接 iterative_deepening() へ進む
@@ -1006,18 +654,13 @@ void Search::YaneuraOuWorker::start_searching() {
 #endif
 
     // 📌 今回の思考時間の設定。
-    //     これは、ponderhitした時にponderhitにパラメーターが付随していれば
-    //     再計算するする必要性があるので、いずれにせよ呼び出しておく必要がある。
-    // 💡 やねうら王では、originalTimeAdjustは用いない。
-
 #if STOCKFISH
     main_manager()->tm.init(limits, rootPos.side_to_move(), rootPos.game_ply(), options,
                             main_manager()->originalTimeAdjust);
 #else
     auto& mainManager = *main_manager();
-
-    mainManager.tm.init(limits, rootPos.side_to_move(), rootPos.game_ply(), options,
-                        mainManager.search_options.max_moves_to_draw);
+    // 時間管理はpre_start_searching()で初期化済み。ponderhitの時刻を上書きしない。
+    // Stochastic Ponderの再探索でも、limits.startTimeに保存された受信時刻を維持する。
 #endif
 
     // 📌 置換表のTTEntryの世代を進める。
@@ -1028,11 +671,10 @@ void Search::YaneuraOuWorker::start_searching() {
     tt.new_search();
     main_manager()->updates.onStart();
 
-#if STOCKFISH
-#else
+#if !STOCKFISH
     // 🌈 やねうら王固有の初期化 🌈
 
-    auto& search_options = mainManager.search_options;
+    auto& search_options = searchOptions;
 
     // PVが詰まるのを抑制するために、前回出力時刻を記録しておく。
     search_options.lastPvInfoTime = limits.startTime;
@@ -1047,18 +689,19 @@ void Search::YaneuraOuWorker::start_searching() {
 
     // 🌈 引き分けのスコア
 
-    // 引き分け時の値として現在の手番に応じた値を設定してやる。
+    // Stochastic Ponderで実際に1手戻した場合、rootの手番は相手なので自分の色を反転する。
+    // オプションがONでも履歴がなく戻していない場合は、通常通りrootの手番を自分とする。
     Color us         = rootPos.side_to_move();
-    int   draw_value = (int) ((us == BLACK ? options["DrawValueBlack"] : options["DrawValueWhite"])
+    Color me         = limits.stochasticPonderRewound ? ~us : us;
+    int   draw_value = (int) ((me == BLACK ? options["DrawValueBlack"] : options["DrawValueWhite"])
                             * Eval::PawnValue / 100);
 
-    // 探索のleaf nodeでは、相手番(root_color != side_to_move)である場合、 +draw_valueではなく、-draw_valueを設定してやらないと非対称な探索となって良くない。
+    // 探索のleaf nodeでは、相手番(me != side_to_move)である場合、 +draw_valueではなく、-draw_valueを設定してやらないと非対称な探索となって良くない。
     // 例) 自分は引き分けを勝ち扱いだと思って探索しているなら、相手は、引き分けを負けとみなしてくれないと非対称になる。
-    drawValueTable[REPETITION_DRAW][us]  = +draw_value;
-    drawValueTable[REPETITION_DRAW][~us] = -draw_value;
+    drawValueTable[REPETITION_DRAW][me]  = +draw_value;
+    drawValueTable[REPETITION_DRAW][~me] = -draw_value;
 
-    // 今回、通常探索をしたかのフラグ
-    // このフラグがtrueなら(定跡にhitしたり1手詰めを発見したりしたので)探索をスキップした。
+    // 定跡・宣言勝ち・合法手なし等で、通常探索を省略したかのフラグ。
     bool search_skipped = true;
 
     // 🌈 ponder用の指し手の初期化
@@ -1068,6 +711,9 @@ void Search::YaneuraOuWorker::start_searching() {
 
     // 探索せずに指し手を返すときの指し手
     Book::ProbeResult probeResult;
+#if defined(USE_ROOT_DFPN)
+    std::vector<Move> matePv;
+#endif
 
 #if defined(SHOGI24)
     // ---------------------
@@ -1091,7 +737,7 @@ void Search::YaneuraOuWorker::start_searching() {
     // 敵玉に利いている自駒があるなら、それを移動させて勝ち。
     if (our_piece)
     {
-        Square from = our_piece.pop();
+        Square from = our_piece.pop_lsb();
         Square to   = their_king;
         Move16 m16  = make_move16(from, to);
         Move   m    = rootPos.to_move(m16);
@@ -1135,6 +781,9 @@ void Search::YaneuraOuWorker::start_searching() {
         main_manager()->updates.onUpdateNoMoves(
           {0, {rootPos.checkers() ? -VALUE_MATE : VALUE_DRAW, rootPos}});
 
+        // Wait for "stop" or "ponderhit" in ponder and infinite mode (see below)
+        while (!threads.stop && (main_manager()->ponder || limits.infinite))
+        {}
         main_manager()->updates.onBestmove(UCIEngine::move(Move::none()), "");
         return;
 
@@ -1173,9 +822,32 @@ void Search::YaneuraOuWorker::start_searching() {
     //     定跡の選択部
     // ---------------------
 
-    probeResult = engine.book.probe(rootPos, main_manager()->updates);
+    probeResult = book.probe(rootPos, main_manager()->updates);
     if (probeResult.bestmove)
         goto SKIP_SEARCH;
+
+#if defined(USE_ROOT_DFPN)
+    // 対局の時間指定時だけ根で一度試す。詰み探索の時間もgoからの経過時間に含め、
+    // 短い持ち時間でも通常探索用に残り時間の半分以上を予約する。
+    if (search_options.rootDfpn && !limits.ponderMode && !limits.stochasticPonderRewound
+        && !limits.infinite && !limits.depth && !limits.nodes && !limits.mate
+        && limits.searchmoves.empty() && int(options["MultiPV"]) == 1)
+    {
+        const auto available = (limits.movetime ? limits.movetime : mainManager.tm.maximum())
+                             - mainManager.tm.elapsed_time();
+        const auto budget = std::min<TimePoint>(int(options["RootDfpnTime"]), available / 2);
+        matePv = search_options.rootDfpn->probe(threads, rootPos, search_options.max_moves_to_draw, budget);
+        if (!matePv.empty() && std::find(rootMoves.begin(), rootMoves.end(), matePv.front()) != rootMoves.end())
+        {
+            probeResult.bestmove = matePv.front();
+            if (matePv.size() > 1)
+                probeResult.pondermove = matePv[1];
+            probeResult.depth = int(matePv.size());
+            probeResult.bestscore = mate_in(probeResult.depth);
+            goto SKIP_SEARCH;
+        }
+    }
+#endif
 #endif
 
     // ---------------------
@@ -1291,19 +963,15 @@ SKIP_SEARCH:
 
     // Lazy SMPの結果を取り出す
 
-#if STOCKFISH
     // 並列探索したうちのbestな結果を保持しているthread
     // まずthisを入れておいて、定跡を返す時などはthisのままにするコードを適用する。
     Worker* bestThread = this;
 
+#if STOCKFISH
     Skill skill =
       Skill(options["Skill Level"], options["UCI_LimitStrength"] ? int(options["UCI_Elo"]) : 0);
-    // TODO : Skillの導入はあとで検討する。
-    //  🤔  それにしてもオプションが3つも増えるの嫌だな…。
 
 #else
-    YaneuraOuWorker* bestThread = this;
-
     Skill skill = Skill(20, 0);
 #endif
 
@@ -1312,12 +980,22 @@ SKIP_SEARCH:
         bestThread = threads.get_best_thread()->worker.get();
 #else
     if (!search_skipped && !limits.depth && !limits.mate && !skill.enabled())
-        bestThread = toYaneuraOuWorker(threads.get_best_thread()->worker);
+        bestThread = threads.get_best_thread()->worker.get();
 #endif
 
     // 次回の探索のときに何らか使えるのでベストな指し手の評価値を保存しておく。
+#if STOCKFISH
     main_manager()->bestPreviousScore        = bestThread->rootMoves[0].score;
     main_manager()->bestPreviousAverageScore = bestThread->rootMoves[0].averageScore;
+#else
+    // 通常探索を省略した場合は、定跡や宣言勝ち・投了のスコアを内部評価値へ戻して使う。
+    // 探索中の平均値もないので、前回平均スコアには同じ値を使う。
+    const Value previousScore =
+      search_skipped ? probeResult.bestscore.to_value() : bestThread->rootMoves[0].score;
+    main_manager()->bestPreviousScore = previousScore;
+    main_manager()->bestPreviousAverageScore =
+      search_skipped ? previousScore : bestThread->rootMoves[0].averageScore;
+#endif
 #if !STOCKFISH
 	// 次回に手番が今回と異なるかを検出するためにgame_ply()を保存しておく。
     main_manager()->lastGamePly = rootPos.game_ply();
@@ -1391,7 +1069,7 @@ SKIP_SEARCH:
             // 💡 このとき、rootMovesの情報を使わないようにしたい。
 
             InfoFull info;
-            info.depth     = 0;
+            info.depth     = probeResult.depth;
             info.selDepth  = 0;
             info.multiPV   = 1;
             info.score     = probeResult.bestscore;
@@ -1402,6 +1080,15 @@ SKIP_SEARCH:
             std::string pv = probeResult.bestmove.to_usi_string();
             if (probeResult.pondermove)
                 pv += " " + probeResult.pondermove.to_usi_string();
+#if defined(USE_ROOT_DFPN)
+            if (!matePv.empty())
+            {
+                info.nodes = search_options.rootDfpn->solver.get_nodes_searched();
+                info.nps = info.nodes * 1000 / time;
+                for (usize i = 2; i < matePv.size(); ++i)
+                    pv += " " + matePv[i].to_usi_string();
+            }
+#endif
             info.pv       = pv;
             info.hashfull = tt.hashfull();
             mainManager.updates.onUpdateFull(info);
@@ -1482,15 +1169,15 @@ SKIP_SEARCH:
 // 📝 探索本体。並列化している場合、ここが各threadの探索のentry point。
 //     Lazy SMPなので、置換表を共有しながらそれぞれのスレッドが勝手に探索しているだけ。
 
-bool Search::YaneuraOuWorker::iterative_deepening() {
+bool Search::Worker::iterative_deepening() {
 
     // もし自分がメインスレッドであるならmainThreadにmain_managerのポインタを代入。
     // 自分がサブスレッドのときは、これはnullptrになる。
     SearchManager* mainThread = (is_mainthread() ? main_manager() : nullptr);
 
 #if !STOCKFISH
-    // やねうら王では探索オプションは、main_managerが持っている。
-    SearchOptions& search_options = main_manager()->search_options;
+    // やねうら王固有の探索オプション。
+    SearchOptions& search_options = searchOptions;
 
     // 各WorkerのPosition::set_ekr()を呼び出して入玉ルールを反映させる必要がある。
     rootPos.set_ekr(search_options.enteringKingRule);
@@ -1505,13 +1192,10 @@ bool Search::YaneuraOuWorker::iterative_deepening() {
 
     // alpha,beta         : aspiration searchの窓の範囲(alpha,beta)
     // delta              : apritation searchで窓を動かす大きさdelta
-    // us                 : この局面の手番側
     // timeReduction      : 読み筋が安定しているときに時間を短縮するための係数。
     // totBestMoveChanges : 直近でbestMoveが変化した回数の統計。読み筋の安定度の目安にする。
     // iterIdx            : 反復深化の時に1回ごとのbest valueを保存するための配列へのindex。0から3までの値をとる。
-    Value  alpha, beta;
-    Value  bestValue     = -VALUE_INFINITE;
-    Color  us            = rootPos.side_to_move();
+    Value  alpha, beta, bestValue;
     double timeReduction = 1, totBestMoveChanges = 0;
     int    delta, iterIdx                        = 0;
 
@@ -1605,25 +1289,23 @@ bool Search::YaneuraOuWorker::iterative_deepening() {
     //   反復深化のループ
     // ---------------------
 
-    // 反復深化の探索深さが深くなって行っているかのチェック用のカウンター
-    // これが増えていない時、同じ深さを再度探索していることになる。(fail highし続けている)
-    // 💡 あまり同じ深さでつっかえている時は、aspiration windowの幅を大きくしてやるなどして回避する必要がある。
+    // increaseDepthがfalseの反復を数え、後で実際の探索深さを調整する。
     // uciPvSentは、現在の反復で最終PVをGUIへ出力済みかを表す。
     int  searchAgainCounter = 0;
-    int  failHighRecovery   = 0;
+    u64  totalEffort        = 0;
     bool uciPvSent          = false;
 
     // 💡 lowPlyHistoryは、試合開始時に1回だけではなく、"go"の度に初期化したほうが強い。
-    lowPlyHistory.fill(98);
+    lowPlyHistory.fill(105);
 
     // Adjust main history for the new root position.
     // 新しいルート局面の探索を始めるとき、以前のmain historyを減衰させる。
     for (Color c : {WHITE, BLACK})
         for (int i = 0; i < UINT_16_HISTORY_SIZE; i++)
-            mainHistory[c][i] = mainHistory[c][i] * 729 / 1024;
+            mainHistory[c][i] = mainHistory[c][i] * 720 / 1024;
 
     // Iterative deepening loop until requested to stop or the target depth is reached
-    // 要求があるか、または目標深度に達するまで反復深化ループを実行します
+    // 停止が要求されるか、目標深度に達するまで反復深化ループを実行する。
 
     // 📝 rootDepthはこのthreadの反復深化での探索中の深さ。
     //     limits.depth("go"コマンドの時に"depth"として指定された探索深さ)が指定されている時は、
@@ -1651,9 +1333,16 @@ bool Search::YaneuraOuWorker::iterative_deepening() {
         // ------------------------
         // Lazy SMPのための初期化
 
+#if STOCKFISH
         // Do not tune these values. They are not intended for playing strength.
         // 詰みを探すモードの閾値。通常対局の棋力調整用ではないのでSPSA対象にしない。
         int seekMateThreshold = 750 + 220000 / (rootDepth * rootDepth);
+#else
+        // Tune only the score threshold in shogi; keep the depth-dependent term fixed.
+        // 将棋では切り替え評価値だけを調整し、深さに応じた項は固定する。
+        const int seekMateThresholdBase = 750;
+        int seekMateThreshold = seekMateThresholdBase + 220000 / (rootDepth * rootDepth);
+#endif
         // ------------------------
 
         // Signal the start of a new iteration
@@ -1667,7 +1356,7 @@ bool Search::YaneuraOuWorker::iterative_deepening() {
         // 最初のPVラインを探索する前に前回イテレーションのスコアを保存し、
         // （新しい）PV 以外のすべての手のスコアを -VALUE_INFINITE に設定する。
 
-        // 💡 aspiration window searchのために反復深化の前回のiterationのスコアをコピーしておく
+        // 前回のスコアとPVを保存し、探索途中の表示や中断時の復元などに使う。
 
         for (usize i = 0; i < rootMoves.size(); ++i)
         {
@@ -1679,13 +1368,8 @@ bool Search::YaneuraOuWorker::iterative_deepening() {
         // 将棋では全root moveを同じrankとして扱うため、pvFirstは0のまま使う。
         usize pvFirst = pvLast = 0;
 
-        // 💡 探索深さを増やすかのフラグがfalseなら、同じ深さを探索したことになるので、
-        //     searchAgainCounterカウンターを1増やす
-#if STOCKFISH
+        // 探索深さを増やすフラグがfalseならカウンターを増やし、後のadjustedDepthに反映する。
         if (!threads.increaseDepth)
-#else
-        if (!main_manager()->increaseDepth)
-#endif
             searchAgainCounter++;
 
         // MultiPV loop: we perform a full root search for each PV line
@@ -1728,9 +1412,8 @@ bool Search::YaneuraOuWorker::iterative_deepening() {
             /*
 				📓 探索窓を狭めてこの範囲で探索して、この窓の範囲のscoreが返ってきたらラッキー、みたいな探索。
 
-					探索が浅いときは (-VALUE_INFINITE,+VALUE_INFINITE)の範囲で探索する。
-					探索深さが一定以上あるなら前回の反復深化のiteration時の最小値と最大値
-					より少し幅を広げたぐらいの探索窓をデフォルトとする。
+					各反復で、前回までの平均評価値を中心にdeltaだけ広げた探索窓を設定する。
+					fail highまたはfail lowなら窓を広げて再探索する。
 
 					Reset aspiration window starting size
 					aspiration windowの開始サイズをリセットする
@@ -1752,23 +1435,20 @@ bool Search::YaneuraOuWorker::iterative_deepening() {
 
             // Reset aspiration window starting size
             // aspiration windowの開始サイズをリセットする。
-            delta     = 5 + threadIdx % 8 + std::abs(rootMoves[pvIdx].meanSquaredScore) / 9000;
+            delta     = 5 + threadIdx % 8 + std::abs(rootMoves[pvIdx].meanSquaredScore) / 11172;
             Value avg = rootMoves[pvIdx].averageScore;
             alpha     = std::max(avg - delta, -VALUE_INFINITE);
             beta      = std::min(avg + delta, VALUE_INFINITE);
 
+#if STOCKFISH
+            seekMate = tbConfig.rootInTB
+                       ? is_decisive(rootMoves[pvIdx].tbScore)
+                       : rootMoves[pvIdx].previousScore != -VALUE_INFINITE
+                           && std::abs(rootMoves[pvIdx].previousScore) >= seekMateThreshold;
+#else
             seekMate = rootMoves[pvIdx].previousScore != -VALUE_INFINITE
                     && std::abs(rootMoves[pvIdx].previousScore) >= seekMateThreshold;
-
-#if STOCKFISH
-            // Adjust optimism based on root move's averageScore
-            // ルート手の averageScore に基づいて楽観度を調整する
-			optimism[us]  = 137 * avg / (std::abs(avg) + 91);
-            optimism[~us] = -optimism[us];
 #endif
-
-			// 🤔 このoptimismは、StockfishのNNUE評価関数で何やら使っているようなのだが…。
-            //     TODO : あとで検討する。
 
             // Start with a small aspiration window and, in the case of a fail
             // high/low, enlarge the window progressively.
@@ -1777,8 +1457,6 @@ bool Search::YaneuraOuWorker::iterative_deepening() {
             // fail highした回数
             // 💡 fail highした回数分だけ探索depthを下げてやるほうが強いらしい。
             int failedHighCnt = 0;
-            if (!pvIdx)
-                failHighRecovery = std::max(0, failHighRecovery - 2);
 
             while (true)
             {
@@ -1790,7 +1468,7 @@ bool Search::YaneuraOuWorker::iterative_deepening() {
                 // （issue #2717 を参照）。
 
                 // fail highするごとにdepthを下げていく処理
-                Depth adjustedDepth = std::max(1, rootDepth - failedHighCnt - failHighRecovery
+                Depth adjustedDepth = std::max(1, rootDepth - failedHighCnt
                                                     - 3 * (searchAgainCounter + 1) / 4);
                 bestValue = search<Root>(rootPos, ss, alpha, beta, adjustedDepth, false);
 
@@ -1809,8 +1487,8 @@ bool Search::YaneuraOuWorker::iterative_deepening() {
                 // MultiPV探索の場合、すでに探索済みのPVラインは保持される点に注意。
 
                 // 📝 それぞれの指し手に対するスコアリングが終わったので並べ替えおく。
-                //    一つ目の指し手以外は-VALUE_INFINITEが返る仕様なので並べ替えのために安定ソートを
-                //    用いないと前回の反復深化の結果によって得た並び順を変えてしまうことになるのでまずい。
+                //    先頭の手と新しい最善手以外は-VALUE_INFINITEになるため、安定ソートを
+                //    用いないと前回の反復深化で得た並び順を変えてしまう。
 
                 std::stable_sort(rootMoves.begin() + pvIdx, rootMoves.begin() + pvLast);
 
@@ -1833,8 +1511,8 @@ bool Search::YaneuraOuWorker::iterative_deepening() {
                 // ただし、Fritz 19 などの GUI がフリーズするのを避けるため、
                 // 深さ N ではなく、10M ノードを超えてから出力を始める。
 
-                // 💡 将棋所のコンソールが詰まるのを予防するために出力を少し抑制する。
-                //    また、go infiniteのときは、検討モードから使用しているわけで、PVは必ず出力する。
+                // 将棋版ではPV出力間隔とOutputFailLHPVでも出力を制限する。
+                // go infiniteでは出力間隔を0にするが、他の出力条件は引き続き適用される。
 
                 if (mainThread && multiPV == 1 && (bestValue <= alpha || bestValue >= beta)
                     && nodes > NODES_LIMIT_OUTPUT
@@ -1844,8 +1522,8 @@ bool Search::YaneuraOuWorker::iterative_deepening() {
                     && (rootDepth < 3
                         || search_options.lastPvInfoTime + search_options.computed_pv_interval
                              <= now())
-                    // outout_fail_lh_pvがfalseならfail high/fail lowのときのPVを出力しない。
-                    && search_options.outout_fail_lh_pv
+                    // output_fail_lh_pvがfalseならfail high/fail lowのときのPVを出力しない。
+                    && search_options.output_fail_lh_pv
 #endif
                 )
 #if STOCKFISH
@@ -1880,15 +1558,10 @@ bool Search::YaneuraOuWorker::iterative_deepening() {
                 else
                     break;
 
-                delta += 47 * delta / 128;
+                delta += 49 * delta / 128;
 
-                assert(alpha >= -VALUE_INFINITE && beta <= VALUE_INFINITE);
+                ASSERT_LV3(alpha >= -VALUE_INFINITE && beta <= VALUE_INFINITE);
             }
-
-            // Gradually increase depth after reduced depth search
-            // 深さを減らした探索の後、探索深さを段階的に回復する。
-            if (failedHighCnt > 0 && !pvIdx)
-                failHighRecovery = (failedHighCnt + 1) / 2 + 2;
 
             if (threads.stop && pvIdx)
             {
@@ -1953,17 +1626,50 @@ bool Search::YaneuraOuWorker::iterative_deepening() {
             // 💡 MultiPVの候補手をスコア順に再度並び替えておく。
             //    (二番目だと思っていたほうの指し手のほうが評価値が良い可能性があるので…)
 
+#if STOCKFISH
+            if (multiPV > 1)
+            {
+                // With rootInTB, tbRank may order rootMoves by DTZ: after a rep for wins,
+                // and for losses with drawing chances. For MultiPV analysis this can lead to
+                // a non-monotonic order of mate scores. So once search has proven a mate or
+                // mated-in score, we order such lines by mate score.
+                if (tbConfig.rootInTB)
+                {
+                    RootMove& searched = rootMoves[pvIdx];
+                    if (!searched.is_inexact())
+                    {
+                        ASSERT_LV3(!((searched.tbRank >= 0 && is_mated(searched.score))
+                                 || (searched.tbRank <= 0 && is_mate(searched.score))));
+                        if (searched.tbRank > 0 && is_mate(searched.score))
+                            searched.tbRank = std::max(searched.tbRank, rootMoves[0].tbRank);
+                        else if (searched.tbRank < 0 && is_mated(searched.score))
+                            for (usize i = 0; i < multiPV; ++i)
+                                searched.tbRank = std::min(searched.tbRank, rootMoves[i].tbRank);
+                    }
+                    std::stable_sort(rootMoves.begin(), rootMoves.begin() + pvIdx + 1,
+                                     [](const RootMove& a, const RootMove& b) {
+                                         return a.tbRank != b.tbRank ? a.tbRank > b.tbRank : a < b;
+                                     });
+                }
+                else
+                    std::stable_sort(rootMoves.begin() + pvFirst, rootMoves.begin() + pvIdx + 1);
+            }
+#else
             std::stable_sort(rootMoves.begin() + pvFirst, rootMoves.begin() + pvIdx + 1);
+#endif
 
+            // Having sorted the PV lines searched so far, we update the GUI
             // Publish only ongoing searches here; the final PV is emitted after stop handling.
             // 途中停止時の最終PVは、以下の復元処理が済んでから出力する。
+#if STOCKFISH
+            if (mainThread && !threads.stop && (pvIdx + 1 == multiPV || nodes > NODES_LIMIT_OUTPUT))
+#else
             if (mainThread && !threads.stop
                 && (pvIdx + 1 == multiPV || nodes > NODES_LIMIT_OUTPUT)
-#if !STOCKFISH
                 // PVの出力間隔を超えている。
                 && search_options.lastPvInfoTime + search_options.computed_pv_interval <= now()
-#endif
             )
+#endif
             {
                 main_manager()->output_pv(*this, threads, tt, rootDepth);
 #if !STOCKFISH
@@ -1973,6 +1679,9 @@ bool Search::YaneuraOuWorker::iterative_deepening() {
                 uciPvSent = (pvIdx + 1 == multiPV);
             }
 
+
+            if (mainThread && !pvIdx)
+                totalEffort = u64(nodes);
 
             if (threads.stop)
                 break;
@@ -2038,8 +1747,7 @@ bool Search::YaneuraOuWorker::iterative_deepening() {
 
 #if !STOCKFISH
 
-        // 🤔 探索深さが、mateの手数の2倍以上になったら、それより短い詰みが
-        //     見つかることは稀だし、探索を停止させて良いと思う。(やねうら王独自)
+        // 詰み手数に2を加えた値の2.5倍より探索深さが大きければ、探索を打ち切る。
         // 💡 multi_pvのときは一つのpvで詰みを見つけただけでは停止するのは良くないので
         //     早期終了はmultiPV == 1のときのみ行なう。
 
@@ -2101,38 +1809,65 @@ bool Search::YaneuraOuWorker::iterative_deepening() {
             && !mainThread->tm.search_end)
 #endif
         {
-            u64 nodesEffort = rootMoves[0].effort * 100000 / std::max(u64(1), u64(nodes));
+            u64 nodesEffort = rootMoves[0].effort * 100000 / std::max(u64(1), totalEffort);
 
-            double fallingEval = (11.325 + 2.115 * (mainThread->bestPreviousAverageScore - bestValue)
-               + 0.987 * (mainThread->iterValue[iterIdx] - bestValue))
+#if STOCKFISH
+            double fallingEval =
+              (11.48 + 2.30 * (mainThread->bestPreviousAverageScore - rootMoves[0].score)
+               + 1.1 * (mainThread->iterValue[iterIdx] - rootMoves[0].score))
               / 100.0;
-            fallingEval = std::clamp(fallingEval, 0.5688, 1.5698);
+#else
+            // Use one sensitivity for both score differences to preserve their relative weights.
+            // 2つの評価差の重みの比を保ち、共通の感度だけを調整する。
+            const int fallingEvalSensitivityQ10 = 1024;
+            const double fallingEvalSensitivity = fallingEvalSensitivityQ10 / 1024.0;
+            double fallingEval =
+              (11.48 + (2.30 * fallingEvalSensitivity)
+                         * (mainThread->bestPreviousAverageScore - rootMoves[0].score)
+               + (1.1 * fallingEvalSensitivity)
+                   * (mainThread->iterValue[iterIdx] - rootMoves[0].score))
+              / 100.0;
+#endif
+            fallingEval = std::clamp(fallingEval, 0.576, 1.728);
 
             // If the bestMove is stable over several iterations, reduce time accordingly
             // bestMove が複数回のイテレーションで安定している場合、それに応じて時間を短縮する
 
+#if STOCKFISH
             timeReduction = std::clamp(
               interpolate(double(rootDepth - lastBestMoveDepth), 4.96, 18.79, 0.639, 1.712), 0.629,
               1.544);
+#else
+            // Move the start of the stability response, keeping the other endpoint fixed.
+            // 安定度に応じた補間の開始位置だけを動かし、終点は固定する。
+            const int stableBestMoveStartCenti = 496;
+            timeReduction = std::clamp(
+              interpolate(double(rootDepth - lastBestMoveDepth), stableBestMoveStartCenti / 100.0,
+                          18.79, 0.639, 1.712),
+              0.629, 1.544);
+#endif
             double reduction =
-              (1.455 + mainThread->previousTimeReduction) / (2.2375 * timeReduction);
+              (1.468 + mainThread->previousTimeReduction) / (2.284 * timeReduction);
 
             // Age out and update PV variability metric
             // PVの変動量を減衰させ、各スレッドの最善手の変化回数を加算する。
             totBestMoveChanges /= 2;
             for (auto&& th : threads)
             {
-#if STOCKFISH
                 totBestMoveChanges += th->worker->bestMoveChanges;
                 th->worker->bestMoveChanges = 0;
-#else
-                auto yw = toYaneuraOuWorker(th->worker);
-                totBestMoveChanges += yw->bestMoveChanges;
-                yw->bestMoveChanges = 0;
-#endif
             }
 
-            double bestMoveInstability = 1.04 + 1.8956 * totBestMoveChanges / threads.size();
+#if STOCKFISH
+            double bestMoveInstability = 1.077 + 2.229 * totBestMoveChanges / threads.size();
+#else
+            // Tune the response to best-move changes while keeping the baseline multiplier fixed.
+            // 基準の倍率は固定し、最善手の変化に対する反応だけを調整する。
+            const int bestMoveInstabilitySensitivityMilli = 2229;
+            double bestMoveInstability =
+              1.077 + (bestMoveInstabilitySensitivityMilli / 1000.0)
+                        * totBestMoveChanges / threads.size();
+#endif
 #if STOCKFISH
             double highBestMoveEffort = std::clamp(
               interpolate(i64(nodesEffort), i64(75800), i64(104510), 0.969, 0.714), 0.693, 0.838);
@@ -2200,7 +1935,7 @@ bool Search::YaneuraOuWorker::iterative_deepening() {
                     threads.stop = true;
             }
             else
-                threads.increaseDepth = mainThread->ponder || elapsedTime <= totalTime * 0.503;
+                threads.increaseDepth = mainThread->ponder || elapsedTime <= totalTime * 0.50;
 
 #else
             /*
@@ -2214,6 +1949,10 @@ bool Search::YaneuraOuWorker::iterative_deepening() {
 					 を呼び出すこと。
 			*/
 
+            // A fraction of the time budget at which starting another iteration is still allowed.
+            // 次の反復を開始してよい、時間予算に対する経過時間の割合。
+            const int increaseDepthRatioPercent = 50;
+
 			if (elapsedTime > std::min(totalTime, double(mainThread->tm.maximum())))
             {
 				if (mainThread->ponder)
@@ -2223,12 +1962,13 @@ bool Search::YaneuraOuWorker::iterative_deepening() {
                     mainThread->tm.set_search_end(elapsedTime);
             }
             else
-                main_manager()->increaseDepth =
-                  mainThread->ponder || elapsedTime <= totalTime * 0.503;
+                threads.increaseDepth =
+                  mainThread->ponder
+                  || elapsedTime <= totalTime * (increaseDepthRatioPercent / 100.0);
 #endif
         }
 
-        mainThread->iterValue[iterIdx] = bestValue;
+        mainThread->iterValue[iterIdx] = rootMoves[0].score;
         iterIdx                        = (iterIdx + 1) & 3;
     }
 
@@ -2244,7 +1984,26 @@ bool Search::YaneuraOuWorker::iterative_deepening() {
         Move pick = skill.best ? skill.best : skill.pick_best(rootMoves, multiPV);
         if (pick != rootMoves[0].pv[0])
         {
+            const auto bestScore = rootMoves[0].score;
             std::swap(rootMoves[0], *std::find(rootMoves.begin(), rootMoves.end(), pick));
+            RootMove& rm = rootMoves[0];
+            // Make sure we do not show an exact and too short mated-in score
+            if (rm.score == -VALUE_INFINITE)
+            {
+                if (rm.previousScore != -VALUE_INFINITE && is_loss(rm.previousScore)
+                    && rm.previousScore < bestScore)
+                {
+                    rm.score = rm.uciScore = rm.previousScore;
+                    rm.pv                  = rm.previousPV;
+                    rm.inexactLower        = true;
+                    rm.inexactUpper        = false;
+                }
+            }
+            else if (is_loss(rm.score) && rm.score < bestScore)
+            {
+                rm.inexactLower = true;
+                rm.inexactUpper = false;
+            }
             uciPvSent = false;
         }
     }
@@ -2252,10 +2011,8 @@ bool Search::YaneuraOuWorker::iterative_deepening() {
     return uciPvSent;
 }
 
-void Search::YaneuraOuWorker::do_move(
-  Position& pos, const Move move, StateInfo& st, const bool givesCheck,
-  const bool capture, Stack* const ss) {
-
+void Search::Worker::do_move(
+  Position& pos, const Move move, const bool givesCheck, const bool capture, Stack& ss) {
 #if STOCKFISH
     // prefetch_key() does not model castling, en passant or promotion exactly.
     // The correction-history prefetches also approximate castling and promotion.
@@ -2264,73 +2021,74 @@ void Search::YaneuraOuWorker::do_move(
     // 補正履歴の先読みもキャスリングと成りについては近似である。
     // これらのまれな手では、使われないキャッシュラインを先読みする。
     prefetch(tt.get_cluster(pos.prefetch_key(move)));
-
-    if (ss != nullptr)
-    {
-        const Piece  pc = pos.moved_piece(move);
-        const Square to = move.to_sq();
-
-        prefetch(&(*(ss - 1)->continuationCorrectionHistory)[pc][to]);
-        prefetch(&(*(ss - 3)->continuationCorrectionHistory)[pc][to]);
-        prefetch(&(*(ss - 5)->continuationCorrectionHistory)[pc][to]);
-    }
+#elif defined(USE_AVX512) && defined(USE_VNNI) && defined(NNUE_CYF_SYMDEDUP)
+    // 親のFTを更新する前に子のTTを先読みし、メモリ待ちと計算を重ねる。
+    prefetch(tt.get_cluster(pos.key_after(move)));
 #endif
 
-#if !STOCKFISH && defined(NNUE_FT_SPARSE8) && defined(USE_AVX512) && defined(EVAL_SFNN) && !defined(NO_PREFETCH)
+    // Stockfish uses the piece before promotion; shogi histories use the piece after promotion.
+    // Stockfishは成り前、将棋の履歴は成り後の駒を使う。moved_piece()の仕様差でこの違いを保つ。
+    // Shogi Move retains the post-promotion piece, so these indices stay valid after do_move().
+    // やねうら王のMoveが成り後の駒情報を保持するため、この添字はdo_move()後にも使える。
+    const Piece  pc = pos.moved_piece(move);
+    const Square to = move.to_sq();
+
+#if STOCKFISH || (defined(USE_AVX512) && defined(EVAL_SFNN))
     // 子局面の補正値が読むss-2/ss-4/ss-6は、着手前にはss-1/ss-3/ss-5に当たる。
-    if (ss != nullptr) {
-        const Piece  pc = pos.moved_piece(move);
-        const Square to = move.to_sq();
-        _mm_prefetch(reinterpret_cast<const char*>(&(*(ss-1)->continuationCorrectionHistory)[pc][to]), _MM_HINT_T0);
-        _mm_prefetch(reinterpret_cast<const char*>(&(*(ss-3)->continuationCorrectionHistory)[pc][to]), _MM_HINT_T0);
-        _mm_prefetch(reinterpret_cast<const char*>(&(*(ss-5)->continuationCorrectionHistory)[pc][to]), _MM_HINT_T0);
-    }
+    prefetch(&(*(&ss - 1)->continuationCorrectionHistory)[pc][to]);
+    prefetch(&(*(&ss - 3)->continuationCorrectionHistory)[pc][to]);
+    prefetch(&(*(&ss - 5)->continuationCorrectionHistory)[pc][to]);
 #endif
 
+#if STOCKFISH
+    if (capture)
+        ss.captureEntry = &capture_entry(captureHistory, pos, move, pos.threats_by(ALL_PIECES));
+#else
+    ss.captureToAttacked = capture && bool(pos.threats_by(ALL_PIECES) & to);
+#endif
 
     // RelaxedAtomic increments use a relaxed load/store pair, avoiding locking instructions.
     // RelaxedAtomicの加算はrelaxedなload/storeで行い、ロック命令を避ける。
     ++nodes;
 
-#if STOCKFISH
-    Dirties& dirties = accumulatorStack.push(pos);
-    pos.do_move(move, st, givesCheck, dirties, &sharedHistory);
-#elif defined(EVAL_SFNN)
-    Eval::NNUE::Dirties& dirties = accumulatorStack.push(pos);
-    pos.do_move(move, st, givesCheck, dirties, &tt, &sharedHistory);
-
-#else
-
-    pos.do_move(move, st, givesCheck, &tt, &sharedHistory);
-
-#endif
-
-    if (ss != nullptr)
-    {
-#if STOCKFISH
-        auto& dirtyPiece = dirties.dirtyPiece;
-        ss->currentMove  = move;
-        ss->continuationHistory =
-          &continuationHistory[ss->inCheck][capture][dirtyPiece.pc][move.to_sq()];
-        ss->continuationCorrectionHistory =
-          &continuationCorrectionHistory[dirtyPiece.pc][move.to_sq()];
-#else
-        // currentMove(現在探索中の指し手)の更新
-        ss->currentMove = move;
-        // やねうら王とStockfishでは、DirtyPieceの構造が違うし、
-        // やねうら王では、移動後の駒(成りの指し手なら成り駒)を使いたい。
-        Piece dp_pc             = pos.moved_piece(move);
-        ss->continuationHistory = &continuationHistory[ss->inCheck][capture][dp_pc][move.to_sq()];
-        ss->continuationCorrectionHistory = &continuationCorrectionHistory[dp_pc][move.to_sq()];
-#endif
+#if !STOCKFISH
+#if defined(NNUE_CYF)
+    // Repeated children of a TT or in-check node can share its FT.
+    auto& parent = accumulatorStack.latest();
+    if (!parent.computed_accumulation) {
+        if (parent.searchedChild)
+            network[numaAccessToken].featureTransformer.ensure_accumulator(pos, false, &parent, refreshTable);
+        parent.searchedChild = true;
     }
+#endif
+#endif
+
+    Dirties& dirties = accumulatorStack.push(pos);
+#if STOCKFISH
+    pos.do_move(move, givesCheck, dirties, &sharedHistory);
+#elif defined(USE_AVX512) && defined(USE_VNNI) && defined(NNUE_CYF_SYMDEDUP)
+    // 先読み済みなので、Position内のTT先読みだけを省く。
+    pos.do_move<void>(move, givesCheck, dirties, nullptr, &sharedHistory);
+#else
+    // 将棋は駒打ち・捕獲による手駒の変化もあり、moveだけからのキー計算は重複処理になる。
+    // do_move()内で次局面の正確なキーが確定した直後にTTをprefetchし、残りの更新と重ねる。
+    // Stockfishとの差分として&ttを残すのは、この先読みの位置を維持するため。
+    pos.do_move(move, givesCheck, dirties, &tt, &sharedHistory);
+#endif
+
+    ss.currentMove                   = move;
+    ss.continuationHistory           = &continuationHistory[ss.inCheck][capture][pc][to];
+    ss.continuationCorrectionHistory = &continuationCorrectionHistory[pc][to];
 }
 
-void Search::YaneuraOuWorker::do_null_move(Position& pos, StateInfo& st, Stack* const ss) {
+void Search::Worker::do_null_move(Position& pos, Stack* const ss) {
 #if STOCKFISH
-    pos.do_null_move(st);
+    pos.do_null_move();
 #else
-    pos.do_null_move(st, tt);
+    pos.do_null_move(tt);
+#endif
+#if !STOCKFISH
+    ss->captureToAttacked             = false;
 #endif
     ss->currentMove                   = Move::null();
     // null moveなので、王手中でも駒取りでもない履歴の番兵を使う。
@@ -2338,36 +2096,44 @@ void Search::YaneuraOuWorker::do_null_move(Position& pos, StateInfo& st, Stack* 
     ss->continuationCorrectionHistory = &continuationCorrectionHistory[NO_PIECE][0];
 }
 
-void Search::YaneuraOuWorker::undo_move(Position& pos, const Move move) {
-
-	pos.undo_move(move);
-
-#if STOCKFISH
+void Search::Worker::undo_move(Position& pos, const Move move) {
+    pos.undo_move(move);
     accumulatorStack.pop();
-#else
-	// やねうら王ではSFNNのときだけaccumulatorStackを使う構造になっている。
-#if defined(EVAL_SFNN)
-    accumulatorStack.pop();
-#endif
-#endif
 }
 
-void Search::YaneuraOuWorker::undo_null_move(Position& pos) { pos.undo_null_move(); }
+void Search::Worker::undo_null_move(Position& pos) { pos.undo_null_move(); }
 
+
+// Stockfish 3ce968fa. 逆数の切り上げ誤差は商で 2^-14 未満となり、
+// 除数が 2^14 未満なら整数除算と同じ結果になる。負数もゼロ方向に丸める。
+static constexpr i64 LmrScale = i64(1) << 32;
+
+inline int Search::Worker::lmr_history(int history, int depth) const {
+    ASSERT_LV3(depth > 0 && std::abs(history) < (1 << 18));
+    return int(i64(history) * lmrMultipliers[std::min(depth, 16)] / LmrScale);
+}
 
 // Reset histories, usually before a new game
 // 履歴をリセットする。通常は新しいゲームの前に実行される。
-void Search::YaneuraOuWorker::clear() {
+void Search::Worker::clear() {
+
+    // SPSAで除数を変更できるので、初回の値をstaticに保持しない。
+    for (int d = 0; d <= 16; ++d)
+    {
+        const int divisor = lmr_divisor(d);
+        ASSERT_LV3(divisor > 2 && divisor < (1 << 14));
+        lmrMultipliers[d] = int((LmrScale + divisor - 1) / divisor);
+    }
 
     mainHistory.fill(-5);
-    captureHistory.fill(-678);
+    captureHistory.fill(-731);
 
     // Each thread clears its part of the dynamically-sized shared histories.
     // The constant-size continuation history is initialized by thread 0 of each NUMA node.
     // 各スレッドは、動的な共有履歴のうち自分の担当範囲を初期化する。
     // 固定サイズのcontinuation historyは、各NUMAノードの先頭スレッドだけが初期化する。
     sharedHistory.correctionHistory.clear_range(-5, numaThreadIdx, numaTotal);
-    sharedHistory.pawnHistory.clear_range(-1238, numaThreadIdx, numaTotal);
+    sharedHistory.pawnHistory.clear_range(-1292, numaThreadIdx, numaTotal);
 
     //     ほとんどの履歴エントリがいずれにせよ後で負になるため、
     //     開始値を「正しい」方向に少しシフトさせるため、負の数で埋めている。
@@ -2382,40 +2148,32 @@ void Search::YaneuraOuWorker::clear() {
             for (StatsType c : {NoCaptures, Captures})
                 for (auto& to : continuationHistory[inCheck][c])
                     for (auto& h : to)
-                        h.fill(-523);
+                        h.fill(-553);
 
-    ttMoveHistory = 0;
+    ttMoveHistory = -40;
 
     for (auto& to : continuationCorrectionHistory)
         for (auto& h : to)
-            h.fill(6);
+            h.fill(5);
 
 
 	// 📝 lowPlyHistoryの初期化は、対局ごとではなく、局面ごと("go"のごと)に変更された。
 
-#if STOCKFISH
     refreshTable.clear(network[numaAccessToken]);
-#else
-#if defined(EVAL_SFNN)
-    accumulatorStack.reset();
-#endif
-#endif
 }
 
 #if !STOCKFISH
 // qsearch<PV>()をTT hitなし扱いで単独呼び出しするためのヘルパー。
 // qsearch内でStack::pvに構築されたPVをpvへ返すので、呼び出し側はこのPVをdo_move()して
 // qsearchのleaf node局面を得られる。通常探索のinfo pv表示のようにTTを辿ってPVを延長しない。
-Value YaneuraOuWorker::qsearch_pv(Position& pos, PVMoves& pv) {
+Value Worker::qsearch_pv(Position& pos, PVMoves& pv) {
 
-#if defined(EVAL_SFNN)
     // 探索開始時と同様、初回evaluate()で差分更新を使わない状態に戻す。
     accumulatorStack.reset();
-#endif
 
     nodes.store(0, std::memory_order_relaxed);
     selDepth = 0;
-    lowPlyHistory.fill(98);
+    lowPlyHistory.fill(105);
     pv.clear();
 
     // iterative_deepening()と同じ余白つきStack初期化。
@@ -2440,7 +2198,8 @@ Value YaneuraOuWorker::qsearch_pv(Position& pos, PVMoves& pv) {
     ss->ttPv        = false;
     ss->ttHit       = false;
 
-    pos.set_ekr(main_manager()->search_options.enteringKingRule);
+    pos.set_ekr(searchOptions.enteringKingRule);
+    pos.set_generate_all_legal_moves(searchOptions.generate_all_legal_moves);
 
     return qsearch<PV, false>(pos, ss, -VALUE_INFINITE, VALUE_INFINITE);
 }
@@ -2459,7 +2218,7 @@ Value YaneuraOuWorker::qsearch_pv(Position& pos, PVMoves& pv) {
 // cutNode : LMRで悪そうな指し手に対してreduction量を増やすnode
 
 template<NodeType nodeType>
-Value Search::YaneuraOuWorker::search(
+SYSV_ABI Value Search::Worker::search(
   Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, const bool cutNode) {
     // -----------------------
     //     nodeの種類
@@ -2516,10 +2275,8 @@ Value Search::YaneuraOuWorker::search(
     // -----------------------
 
 	// pv : このnodeからのPV line(読み筋)
-    // st : do_move()するときに必要
 
     PVMoves   pv;
-	StateInfo st;
 
 	// posKey       : このnodeのhash key
 
@@ -2546,29 +2303,20 @@ Value Search::YaneuraOuWorker::search(
 #else
 	Value bestValue, value, eval, probCutBeta;
 #endif
-	// givesCheck			: moveによって王手になるのか
-	// improving			: 直前のnodeから評価値が上がってきているのか
+	// improving			: 同じ手番の2ply前のstaticEvalより評価値が上がっているのか
 	//   このフラグを各種枝刈りのmarginの決定に用いる
 	//   cf. Tweak probcut margin with 'improving' flag : https://github.com/official-stockfish/Stockfish/commit/c5f6bd517c68e16c3ead7892e1d83a6b1bb89b69
 	//   cf. Use evaluation trend to adjust futility margin : https://github.com/official-stockfish/Stockfish/commit/65c3bb8586eba11277f8297ef0f55c121772d82c
-	// priorCapture         : 1つ前の局面は駒を取る指し手か？
 	// opponentWorsening    : 相手の状況が悪化しているかのフラグ
 
-	bool  givesCheck, improving, priorCapture, opponentWorsening;
-
-	// capture              : moveが駒を捕獲する指し手もしくは歩を成る手であるか
-    // ttCapture			: 置換表の指し手がcaptureする指し手であるか
-
-	bool  capture, ttCapture;
+	bool  improving, opponentWorsening;
 
 	// priorReduction       : 1手前の局面でのreductionの量
-	// movedPiece           :  moveによって移動させる駒
 
-	int   priorReduction;
-    Piece movedPiece;
+	int   priorReduction, staticEvalDiff;
 
-	// capturesSearched : このnodeで生成した、MovePickerから取得した駒を捕獲する指し手を順番に格納する  (+歩の成り)
-    // quietsSearched   : このnodeで生成した、MovePickerから取得した駒を捕獲しない指し手を順番に格納する(-歩の成り)
+	// capturesSearched : このnodeで探索し、bestMoveに選ばれなかった捕獲手を探索順に格納する。
+    // quietsSearched   : 同じ条件の駒を取らない手を格納する。駒を取らない歩成りもこちら。
 
     SearchedList capturesSearched;
     SearchedList quietsSearched;
@@ -2581,25 +2329,25 @@ Value Search::YaneuraOuWorker::search(
 	//     nodeの初期化
 
     ss->inCheck        = pos.checkers();
-    priorCapture       = pos.captured_piece();
+    const bool priorCapture = pos.captured_piece();
     Color us           = pos.side_to_move();
     ss->moveCount      = 0;
     bestValue          = -VALUE_INFINITE;
 #if STOCKFISH
-    maxValue           =  VALUE_INFINITE;
+    maxValue      = VALUE_INFINITE;
     // 📝 将棋ではtable probe使っていないのでmaxValueは関係ない。
 #else
     // やねうら王探索で追加した思考エンジンオプション
-    auto& search_options = main_manager()->search_options;
+    auto& search_options = searchOptions;
 #endif
 
     // 前回の反復深化で得たPV lineを辿っているか。
-    // Stockfishでは、このline上でIIRとquiet shallow pruningを抑制して、
+    // Stockfishと同様、このline上でIIRとquiet shallow pruningを抑制して、
     // 前回のPVを浅い枝刈りで壊しにくくしている。
-    ss->followPV = rootNode
-                || ((ss - 1)->followPV
-                    && (static_cast<usize>(ss->ply - 1) < lastIterationIdxPV.size()
-                        && (ss - 1)->currentMove == lastIterationIdxPV[ss->ply - 1]));
+    ss->followPV =
+      rootNode
+      || ((ss - 1)->followPV && static_cast<usize>(ss->ply - 1) < lastIterationIdxPV.size()
+          && (ss - 1)->currentMove == lastIterationIdxPV[ss->ply - 1]);
 
 #if !STOCKFISH
 // 🌈 evaluateをlazyにする拡張。
@@ -2617,22 +2365,34 @@ Value Search::YaneuraOuWorker::search(
         evaluated = true;
         return this->evaluate(pos);
     };
-    auto do_move = [&](Position & pos, Move move, StateInfo& st, bool givesCheck, bool capture, Stack* ss) {
+    auto do_move = [&](Position & pos, Move move, bool givesCheck, bool capture, Stack& ss) {
         if (!evaluated)
         {
             evaluated = true;
+            #if defined(EVAL_NNUE)
+            Eval::evaluate_with_no_return(network[numaAccessToken], pos, accumulatorStack, refreshTable);
+#elif defined(EVAL_KPPT) || defined(EVAL_KPP_KKPT)
+            Eval::evaluate_with_no_return(pos, accumulatorStack);
+#else
             Eval::evaluate_with_no_return(pos);
+#endif
         }
-        this->do_move(pos, move, st, givesCheck, capture, ss);
+        this->do_move(pos, move, givesCheck, capture, ss);
     };
 
-    auto do_null_move = [&](Position& pos, StateInfo& st, Stack* const ss) {
+    auto do_null_move = [&](Position& pos, Stack* const ss) {
         if (!evaluated)
         {
             evaluated = true;
+            #if defined(EVAL_NNUE)
+            Eval::evaluate_with_no_return(network[numaAccessToken], pos, accumulatorStack, refreshTable);
+#elif defined(EVAL_KPPT) || defined(EVAL_KPP_KKPT)
+            Eval::evaluate_with_no_return(pos, accumulatorStack);
+#else
             Eval::evaluate_with_no_return(pos);
+#endif
         }
-        this->do_null_move(pos, st, ss);
+        this->do_null_move(pos, ss);
     };
 #endif
 #endif
@@ -2696,38 +2456,17 @@ Value Search::YaneuraOuWorker::search(
 	            return value_from_tt(draw_value(draw_type, pos.side_to_move()), ss->ply);
         }
 
-		// 📌 将棋では手数を超えたら無条件で引き分け扱い。
-        if (threads.stop.load(std::memory_order_relaxed) || ss->ply >= MAX_PLY
-            || pos.game_ply() > search_options.max_moves_to_draw)
+        if (threads.stop.load(std::memory_order_relaxed) || ss->ply >= MAX_PLY)
             return draw_value(REPETITION_DRAW, pos.side_to_move()) + value_draw(nodes);
+
+        // 最後の許容手で詰ませた場合は、手数上限による引き分けより勝敗を優先する。
+        // 例：上限256手なら、257手目の局面で合法手がなければ負け、それ以外は引き分け。
+        // 256手目に合法手があっても、その手で相手を詰ませることがあるので確認が必要。
+        // 連続王手の千日手などは上で判定済み。合法手生成は上限超過時にだけ行う。
+        if (pos.game_ply() > search_options.max_moves_to_draw)
+            return pos.is_mated() ? mated_in(ss->ply)
+                                 : draw_value(REPETITION_DRAW, pos.side_to_move()) + value_draw(nodes);
 #endif
-
-		/*
-		📝 備考
-
-			256手ルールで
-			1. 256手目の局面で判定を行う場合は、
-				「詰まされていない、かつ、連続王手の千日手が成立していない」ならば、
-				引き分けとしてreturnして良い。
-
-			2. 257手目の局面で判定を行う場合は、
-				この局面に到達したということは、256手目の局面で合法手があったということだから、
-				引き分けとしてreturnして良い。
-
-			ということになる。1.の方式でやったほうが、256手目の局面で指し手生成とか
-			1手ずつ試していくのとかが丸ごと端折れるので探索効率は良いのだが、コードが複雑になる。
-
-			2.の方式でやっていいならば、257手目の局面なら単にreturnするだけで済む。
-			探索効率は少し悪いが、コードは極めてシンプルになる。
-
-			また、256手ルールで256手目である指し手を指して、257手目の局面で連続王手の千日手が
-			成立するときはこれは非合法手扱いをすべきだと思う。
-
-			だから、2.の方式で判定するときは、この連続王手の千日手判定を先にやってから、
-			257手目の局面であるかの判定を行う必要がある。
-
-			上記のコードは、そうなっている。
-		*/
 
 		// -----------------------
 
@@ -2766,7 +2505,7 @@ Value Search::YaneuraOuWorker::search(
 
 	// 前の指し手で移動させた先の升目
     // null moveのときはis_ok() == falseなのでSQ_NONEとする。
-    Square prevSq  = ((ss - 1)->currentMove).is_ok() ? ((ss - 1)->currentMove).to_sq() : SQ_NONE;
+    Square prevSq  = (ss - 1)->currentMove.is_ok() ? (ss - 1)->currentMove.to_sq() : SQ_NONE;
     bestMove       = Move::none();
     priorReduction = (ss - 1)->reduction;
     (ss - 1)->reduction = 0;
@@ -2795,6 +2534,7 @@ Value Search::YaneuraOuWorker::search(
 			つまり、probeして情報だけ利用する感じのようだ。情報は使えるということなのだろうか…。
 
 			posKey = excludedMove == Move::none() ? pos.hash_key() : pos.hash_key() ^ HASH_KEY(make_key(excludedMove));
+			↑これは旧APIでの例。現在のPositionではhash_key()ではなくkey()を用いる。
 			↑このときpos.key()のbit0を破壊することは許されないので、make_key()でbit0はクリアしておく。
 			excludedMoveがMove::none()の時はkeyを変更してはならない。
 
@@ -2819,7 +2559,7 @@ Value Search::YaneuraOuWorker::search(
 			だからexcluded moveがある時は、局面のhash keyを、このexcluded moveを
 			考慮したhash keyに変更して別のTTEntryを用いるようにしていた。
 
-			そのコードが上の pos.hash_key() ^ HASH_KEY(make_key(excludedMove) の部分である。
+			そのコードが上の pos.hash_key() ^ HASH_KEY(make_key(excludedMove)) の部分である。
 			(make_keyはexcludedMoveをseedとする疑似乱数を生成する)
 
 			ところが、これをStockfishの上のcommitは、廃止するというのである。
@@ -2837,7 +2577,13 @@ Value Search::YaneuraOuWorker::search(
 	*/
 
     posKey                         = pos.key();
+#if STOCKFISH
+    auto [ttHit, ttData, ttWriter] = tt.probe(posKey);
+#else
     auto [ttHit, ttData, ttWriter] = tt.probe(posKey, pos);
+#endif
+
+    ASSERT_LV3(ttHit || (ttData.move == Move::none() && ttData.value == VALUE_NONE));
 
     // Need further processing of the saved data
     // 保存されていたデータのさらなる処理が必要です
@@ -2850,18 +2596,9 @@ Value Search::YaneuraOuWorker::search(
 			置換表にhitしなければMove::none()
 			RootNodeであるなら、(MultiPVなどでも)現在注目している1手だけがベストの指し手と仮定できるから、
 			それが置換表にあったものとして指し手を進める。
-	
-		⚠
-	
-		    TTにMove::win()も指し手として書き出す場合は、
-		    tte->move()にはMove::win()も含まれている可能性がある。
-		    この時、pos.to_move(MOVE_WIN) == Move::win()なので、ttMove == Move::win()となる。
-		    ⇨ 現状のやねうら王では、Move::win()はTTに書き出さない。
 	*/
 
-	ttData.move  = rootNode ? rootMoves[pvIdx].pv[0]
-                 : ttHit    ? ttData.move
-                            : Move::none();
+    ttData.move  = rootNode ? rootMoves[pvIdx].pv[0] : ttData.move;
 
 	// 置換表上のスコア
     // 💡 置換表にhitしなければVALUE_NONE
@@ -2869,18 +2606,33 @@ Value Search::YaneuraOuWorker::search(
     // singular searchとIIDとのスレッド競合を考慮して、ttValue , ttMoveの順で取り出さないといけないらしい。
     // cf. More robust interaction of singular search and iid : https://github.com/official-stockfish/Stockfish/commit/16b31bb249ccb9f4f625001f9772799d286e2f04
 
-    ttData.value =
 #if STOCKFISH
-      ttHit ? value_from_tt(ttData.value, ss->ply, pos.rule50_count()) : VALUE_NONE;
+    ttData.value = value_from_tt(ttData.value, ss->ply, pos.rule50_count());
 #else
-      ttHit ? value_from_tt(ttData.value, ss->ply) : VALUE_NONE;
+    ttData.value = value_from_tt(ttData.value, ss->ply);
 #endif
 
-	// 📝 置換表の指し手にpseudo_legalではない指し手が混じっていたら、
-	//     それは先後の局面を間違えた置換表Entryに書き出してしまっているバグ。
+#if !STOCKFISH
+    // MOVE_WINは通常手として捕獲判定や履歴更新に渡さず、宣言勝ちを再確認する。
+    if (ttData.move == Move::win())
+    {
+        if (!rootNode && excludedMove != Move::win() && pos.DeclarationWin() == Move::win())
+            return mate_in(ss->ply + 1);
+
+        // 成立しない終局マーカーの手・評価値は利用しない。
+        ttData.move  = Move::none();
+        ttData.value = VALUE_NONE;
+        ttData.eval  = VALUE_NONE;
+        ttHit = ss->ttHit = false;
+        ttData.is_pv = false;
+    }
+#endif
+
+	// TTの成る手は、移動元か移動先が敵陣にあることを確認する。
+	// legal_promote()はpseudo_legal()やlegal()全体を検査する関数ではない。
 	ASSERT_LV3(pos.legal_promote(ttData.move));
 
-    ss->ttPv     = excludedMove ? ss->ttPv : PvNode || (ttHit && ttData.is_pv);
+    ss->ttPv     = excludedMove ? ss->ttPv : PvNode || ttData.is_pv;
 
 	/*
 		置換表の指し手がcaptureであるか。
@@ -2894,7 +2646,7 @@ Value Search::YaneuraOuWorker::search(
 		→ Stockfishでcapture_stage()になっているところはそれに倣うことにした。[2023/11/05]
 	*/
 
-    ttCapture    = ttData.move && pos.capture_stage(ttData.move);
+    const bool ttCapture = ttData.move && pos.capture_stage(ttData.move);
 
     // At this point, if excluded, skip straight to step 6, static eval. However,
     // to save indentation, we list the condition in all code between here and there.
@@ -2915,41 +2667,52 @@ Value Search::YaneuraOuWorker::search(
 #if !STOCKFISH
 
 	// 将棋にはtablebaseはないが、代わりに宣言勝ちというのがある。
-    // 宣言勝ちと1手詰めだと1手詰めの方が圧倒的に多いので、まず1手詰め判定を行う。
+    // 通常手をTTへ保存する前に、宣言勝ちを確認する。両方成立する局面もMOVE_WINとして保存する。
 
     // 🌈 以下は、やねうら王独自のコード 🌈
+
+	// -----------------------
+    //      宣言勝ちか？
+    // -----------------------
+
+	// TTに指し手がない場合とPV nodeでは宣言勝ちを確認する。
+    // MOVE_WINのTT手は、この処理より前に再確認している。
+    if (!ttData.move || PvNode)
+    {
+        // 💡 王手がかかってようがかかってまいが、宣言勝ちの判定は正しい。
+        //     (トライルールのとき王手を回避しながら入玉することはありうるので)
+        //     トライルールのときここで返ってくるのは16bitのmoveだが、置換表に格納するには問題ない。
+        move = pos.DeclarationWin();
+        if (move != Move::none())
+        {
+            bestValue = mate_in(
+                ss->ply + 1);  // 1手詰めなのでこの次のnodeで(指し手がなくなって)詰むという解釈
+
+            ASSERT_LV3(pos.legal_promote(move));
+            // 点数制の宣言勝ちは終局マーカーとして保存する。トライルールの保存は従来どおり行わない。
+            // 除外手探索の結果は、除外のない局面のTTへ書き込まない。
+            if (!excludedMove && move == Move::win())
+                ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv, BOUND_EXACT,
+                               std::min(MAX_PLY - 1, depth + 6), move, VALUE_NONE,
+                               tt.generation());
+
+            return bestValue;
+        }
+        // このあと1手詰めも確認してから、通常手や静的評価をTTへ保存する。
+    }
+
 
     // -----------------------
     //    1手詰みか？
     // -----------------------
 
 	/*
-		📝 ttHitしている時は、すでに1手詰め・宣言勝ちの判定は完了しているはずなので行わない。
-			excludedMoveがある時はttHitしてttMoveがあるはずだが、置換表壊されるケースがあるので
-			念のためチェックはしないといけない。
-
-			!rootnodeではなく!PvNodeの方がいいかも？
-			(PvNodeでは置換表の指し手を信用してはいけないという方針なら)
-
-			excludedMoveがある時には本当は、それを除外して詰み探索をする必要があるが、
-			詰みがある場合は、singular extensionの判定の前までにbeta cutするので、結局、
-			詰みがあるのにexcludedMoveが設定されているということはありえない。
-			よって、「excludedMoveは設定されていない」時だけ詰みがあるかどうかを調べれば良く、
-			この条件を詰み探索の事前条件に追加することができる。
-		
-			ただし、excludedMoveがある時、singular extensionの事前条件を満たすはずで、
-			singular extensionはttMoveが存在することがその条件に含まれるから、
-			ss->ttHit == trueになっているはず。
-		
-			RootNodeでは1手詰め判定、ややこしくなるのでやらない。(RootMovesの入れ替え等が発生するので)
-			置換表にhitしたときも1手詰め判定はすでに行われていると思われるのでこの場合もはしょる。
-			depthの残りがある程度ないと、1手詰めはどうせこのあとすぐに見つけてしまうわけで1手詰めを
-			見つけたときのリターン(見返り)が少ない。
-			ただ、静止探索で入れている以上、depth == 1でも1手詰めを判定したほうがよさげではある。
+		📝 root以外で、TTにヒットせず、除外手もなく、王手されていない場合に1手詰めを調べる。
+			rootではRootMovesの扱いが必要なため、ここでは調べない。
+			除外手探索では、除外する手を含めたmate_1ply()の結果をそのまま使えない。
 	*/
 
 	if (!rootNode && !ttHit
-		// TODO : この条件必要なのか？
         && !excludedMove
     )
     {
@@ -3003,47 +2766,6 @@ Value Search::YaneuraOuWorker::search(
         }
 	}
 
-	// -----------------------
-    //      宣言勝ちか？
-    // -----------------------
-
-	// 置換表にhitしていないときは宣言勝ちの判定をまだやっていないということなので今回やる。
-    // PvNodeでは置換表の指し手を信用してはいけないので毎回やる。
-    if (!ttData.move || PvNode)
-    {
-        // 💡 王手がかかってようがかかってまいが、宣言勝ちの判定は正しい。
-        //     (トライルールのとき王手を回避しながら入玉することはありうるので)
-        //     トライルールのときここで返ってくるのは16bitのmoveだが、置換表に格納するには問題ない。
-        move = pos.DeclarationWin();
-        if (move != Move::none())
-        {
-            bestValue = mate_in(
-                ss->ply + 1);  // 1手詰めなのでこの次のnodeで(指し手がなくなって)詰むという解釈
-
-            ASSERT_LV3(pos.legal_promote(move));
-            /*
-				if (!excludedMove)
-					ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv, BOUND_EXACT,
-						std::min(MAX_PLY - 1, depth + 6),
-						is_ok(move) ? move : MOVE_NONE, // MOVE_WINはMOVE_NONEとして書き出す。
-						VALUE_NONE, TT.generation());
-			*/
-
-			/*
-				📝  is_ok(m)は、MOVE_WINではない通常の指し手(トライルールの時の51玉のような指し手)は
-					 その指手を置換表に書き出すという処理。
-            
-					 probe()でttData.move == MOVE_WINのケースを完全に考慮するのは非常に難しい。
-             　		 MOVE_WINの値は、置換表に書き出さないほうがいいと思う。
-            
-					 また、置換表にわざと書き込まないことによって、次にこのnodeに訪問したときに
-					 再度入玉判定を行い、枝刈りされることを期待している。
-			*/
-
-            return bestValue;
-        }
-        // 🤔 1手詰めと宣言勝ちがなかったのでこの時点でもsave()したほうがいいような気がしなくもない。
-    }
 
 #endif // STOCKFISH
 
@@ -3064,7 +2786,7 @@ Value Search::YaneuraOuWorker::search(
 		📝  excludedMoveがあるときは、この局面の情報をTTに保存してはならない。
 			 (同一局面で異なるexcludedMoveを持つ局面が同じhashkeyを持つので情報の一貫性がなくなる。)
 			 ⇨ 異なるexcludedMoveに対して異なるhashkeyを持てばいいのだが
-			   例: auto posKey = pos.hash_key() ^ make_key(excludedMove);
+			   例: auto posKey = pos.key() ^ make_key(excludedMove); // make_keyは旧実装の関数
 			 (以前のStockfishのバージョンではそのようにしていた)
 			  現在のコードのほうが強いようで、そのコードは取り除かれた。
 	*/
@@ -3073,8 +2795,8 @@ Value Search::YaneuraOuWorker::search(
         // Never assume anything about values stored in TT
         // TTに格納されている値に関して何も仮定はしない
 
-        // 💡 置換表にhitしたなら、評価値が記録されているはずだから、それを取り出しておく。
-        //     あとで置換表に書き込むときにこの値を使えるし、各種枝刈りはこの評価値をベースに行なうから。
+		// TTの静的評価を取り出す。記録がないなど無効な場合は評価関数を呼ぶ。
+		// 枝刈りに使う値には、その後で補正履歴を適用する。
 
 		unadjustedStaticEval = ttData.eval;
         if (!is_valid(unadjustedStaticEval))
@@ -3142,13 +2864,9 @@ Value Search::YaneuraOuWorker::search(
 		📝 improvingは、評価値が2手前の局面から上がって行っているのかのフラグ
 		    上がって行っているなら枝刈りを甘くする。
 
-		    VALUE_NONEの場合は、王手がかかっていてevaluate()していないわけだから、
-		    枝刈りを甘くして調べないといけないのでimproving扱いとする。
-
-		💡 VALUE_NONE == 32002なのでこれより大きなstaticEvalの値であることはない。
+		    王手中のstaticEvalは2手前から引き継ぐ。
+		    VALUE_NONEを含む場合も特別扱いせず、下の比較式に従う。
 	*/
-
-    improving = ss->staticEval > (ss - 2)->staticEval;
 
 	/*
 		📝 opponentWorseningは、相手の状況が悪化しているかのフラグ。
@@ -3158,7 +2876,12 @@ Value Search::YaneuraOuWorker::search(
 		    相手の評価値が悪くなっていっていることを意味している。
 	*/
 
-    opponentWorsening = ss->staticEval > -(ss - 1)->staticEval;
+    // 静的評価が未設定なら、評価差は0として扱う。
+    staticEvalDiff = is_valid((ss - 1)->staticEval) && is_valid(ss->staticEval)
+                       ? (ss - 1)->staticEval + ss->staticEval
+                       : 0;
+    improving         = ss->staticEval > (ss - 2)->staticEval;
+    opponentWorsening = staticEvalDiff > 0;
 
 	// 📝 1手前のreductionに応じた残りdepthの調整
 
@@ -3167,7 +2890,7 @@ Value Search::YaneuraOuWorker::search(
 
     if (priorReduction >= 3 && !opponentWorsening)
         depth++;
-    if (priorReduction >= 2 && depth >= 2 && ss->staticEval + (ss - 1)->staticEval > 173)
+    if (priorReduction >= 2 && depth >= 2 && staticEvalDiff > 166)
         depth--;
 
     // Step 6. At non-PV nodes we check for an early TT cutoff. Note that we
@@ -3181,7 +2904,7 @@ Value Search::YaneuraOuWorker::search(
         // Case A: TT entry can produce a cutoff
         // 十分な深さがあり、現在の窓に対するboundが正しければカットできる。
         if ((ttData.bound & (ttData.value >= beta ? BOUND_LOWER : BOUND_UPPER))
-            && (cutNode == (ttData.value >= beta) || depth > 5))
+            && (cutNode == (ttData.value >= beta) || depth > 4))
 
     {
         // If the ttMove is quiet, update move sorting heuristics on TT hit
@@ -3189,35 +2912,19 @@ Value Search::YaneuraOuWorker::search(
 
         if (ttData.move && ttData.value >= beta)
         {
-			/*
-				📝 備考
-
-					置換表の指し手でbeta cutが起きたのであれば、この指し手をkiller等に登録する。
-					捕獲する指し手か成る指し手であればこれは(captureで生成する指し手なので)killerを更新する価値はない。
-
-					ただし置換表の指し手には、hash衝突によりpseudo-leaglでない指し手である可能性がある。
-					update_quiet_stats()で、この指し手の移動元の駒を取得してCounter Moveとするが、
-					それがこの局面の手番側の駒ではないことがあるのでゆえにここでpseudo_legalのチェックをして、
-					Counter Moveに先手の指し手として後手の指し手が登録されるような事態を回避している。
-					その時に行われる誤ったβcut(枝刈り)は許容できる。(non PVで生じることなのでそこまで探索に対して悪い影響がない)
-					cf. https://yaneuraou.yaneu.com/2021/08/17/about-the-yaneuraou-bug-that-appeared-in-the-long-match/
-
-					やねうら王ではttMoveがMove::win()であることはありうるので注意が必要。
-					is_ok(m)==falseの時、Position::to_move(m)がmをそのまま帰すことは保証されている。
-					そのためttMoveがMove::win()でありうる。これはstatのupdateをされると困るのでis_ok()で弾く必要がある。
-					is_ok()は、ttMove == Move::none()の時はfalseなのでこの条件を省略できる。
-					⇨　Move::win()書き出すの、筋が良くないし、入玉自体が超レアケースなので棋力に影響しないし、これやめることにする。
-
-					If ttMove is quiet, update move sorting heuristics on TT hit (~2 Elo)
-					置換表にhitした時に、ttMoveがquietの指し手であるなら、指し手並び替えheuristics(quiet_statsのこと)を更新する。
-			*/
+            // quietなTT手でfail highした場合、update_quiet_histories()で
+            // main・low-ply・continuation・pawn historyを更新する。
+            // killerやCounter Moveを登録していた頃とは更新対象が異なる。
+            // MOVE_WINはTT読み出し直後に処理済みなので、通常手としてここへ渡さない。
+            // TTの指し手取り違いに関する過去の調査:
+            // https://yaneuraou.yaneu.com/2021/08/17/about-the-yaneuraou-bug-that-appeared-in-the-long-match/
 
             // Bonus for a quiet ttMove that fails high
-            // fail highしたquietなquietな(駒を取らない)ttMove(置換表の指し手)に対するボーナス
+            // fail highしたquietな(駒を取らない)ttMove(置換表の指し手)に対するボーナス
 
             if (!ttCapture)
                 update_quiet_histories(pos, ss, *this, ttData.move,
-                                       131 * depth);
+                                       142 * depth);
 
             // Extra penalty for early quiet moves of the previous ply
             // 1手前の早い時点のquietの指し手に対する追加のペナルティ
@@ -3225,7 +2932,7 @@ Value Search::YaneuraOuWorker::search(
             // 💡 1手前がMove::null()であることを考慮する必要がある。
 
             if (prevSq != SQ_NONE && (ss - 1)->moveCount < 5 && !priorCapture)
-                update_continuation_histories(ss - 1, pos.piece_on(prevSq), prevSq, -2142);
+                update_continuation_histories(ss - 1, pos.piece_on(prevSq), prevSq, -2240);
         }
 
         // Partial workaround for the graph history interaction problem.
@@ -3239,16 +2946,17 @@ Value Search::YaneuraOuWorker::search(
         if (pos.rule50_count() < 96)
         {
 #endif
-            if (depth >= 7 && ttData.move
 #if STOCKFISH
-                && pos.legal(ttData.move)
+            if (depth >= 7 && ttData.move && pos.legal(ttData.move)
+                && !is_decisive(ttData.value))
 #else
+            if (depth >= 7 && ttData.move
                 && pos.pseudo_legal(ttData.move, search_options.generate_all_legal_moves)
                 && pos.legal(ttData.move)
-#endif
                 && !is_decisive(ttData.value))
+#endif
             {
-                pos.do_move(ttData.move, st);
+                pos.do_move(ttData.move);
                 Key nextPosKey = pos.key();
 #if STOCKFISH
                 auto [ttHitNext, ttDataNext, ttWriterNext] = tt.probe(nextPosKey);
@@ -3275,7 +2983,7 @@ Value Search::YaneuraOuWorker::search(
         // ケースB：カットにはならないが深さは十分なので、boundの向きが窓と逆である。
         else if (depth > 5)
         {
-            assert(!(ttData.bound & (ttData.value >= beta ? BOUND_LOWER : BOUND_UPPER)));
+            ASSERT_LV3(!(ttData.bound & (ttData.value >= beta ? BOUND_LOWER : BOUND_UPPER)));
             // If such a mismatch is the only reason cutoff failed, the TT entry is now useless
             // (*Scaler) This is very close to secondary aging, a known antiscaler. The depth
             // and window conditions seem to be key to decent scaling.
@@ -3359,28 +3067,28 @@ Value Search::YaneuraOuWorker::search(
 		📝 局面の静的評価値(eval)が得られたので、以下ではこの評価値を用いて各種枝刈りを行なう。
 		    王手中、またはTTカットで探索を終了する場合は、ここでは履歴を更新しない。
 
-			is_ok()はMove::null()かのチェック。
-			1手前でMove::null()ではなく、王手がかかっておらず、駒を取る指し手ではなかったなら…。
+			1手前が通常の指し手で、王手がかかっておらず、駒を取る指し手でもなかった場合に更新する。
+			is_ok()はnull moveを含む特殊な指し手を除外する。
 	*/
 
 
-    if (((ss - 1)->currentMove).is_ok() && !(ss - 1)->inCheck && !priorCapture)
+    if ((ss - 1)->currentMove.is_ok() && !(ss - 1)->inCheck && !priorCapture)
     {
 #if STOCKFISH
-        int evalDiff = std::clamp(-int((ss - 1)->staticEval + ss->staticEval), -189, 194) + 60;
-        mainHistory[~us][((ss - 1)->currentMove).raw()] << evalDiff * 11;
+        int evalDiff = std::clamp(-staticEvalDiff, -191, 177) + 60;
+        mainHistory[~us][(ss - 1)->currentMove.raw()] << evalDiff * 10;
         if (!ttHit && type_of(pos.piece_on(prevSq)) != PAWN
-            && ((ss - 1)->currentMove).type_of() != PROMOTION)
-            sharedHistory.pawn_entry(pos)[pos.piece_on(prevSq)][prevSq] << evalDiff * 13;
+            && (ss - 1)->currentMove.type_of() != PROMOTION)
+            sharedHistory.pawn_entry(pos)[pos.piece_on(prevSq)][prevSq] << evalDiff * 14;
 #else
         // やねうら王ではQ8化する。評価差と係数の積はQ16なので65536で割る。
         const int evalDiffQ8 =
-          std::clamp(-int((ss - 1)->staticEval + ss->staticEval) * 256, -48384, 49664) + 15360;
-        mainHistory[~us][((ss - 1)->currentMove).raw()] << evalDiffQ8 * 2816 / 65536;
+          std::clamp(-staticEvalDiff * 256, -48896, 45312) + 15360;
+        mainHistory[~us][(ss - 1)->currentMove.raw()] << evalDiffQ8 * 2560 / 65536;
         if (!ttHit && type_of(pos.piece_on(prevSq)) != PAWN
-            && ((ss - 1)->currentMove).type_of() != PROMOTION)
+            && (ss - 1)->currentMove.type_of() != PROMOTION)
             sharedHistory.pawn_entry(pos)[pos.piece_on(prevSq)][prevSq]
-              << evalDiffQ8 * 3328 / 65536;
+              << evalDiffQ8 * 3584 / 65536;
 #endif
     }
 
@@ -3393,7 +3101,7 @@ Value Search::YaneuraOuWorker::search(
     // 評価値が非常に低いallNodeでは通常探索を省き、qsearchの値を返す。
     // 詰み探索モードでは、この枝刈りを行わない。
 
-    if (allNode && eval < alpha - 342 * depth && !seekMate)
+    if (allNode && eval < alpha - 339 * depth && !seekMate)
         return qsearch<NonPV>(pos, ss, alpha, beta);
 
 	// -----------------------
@@ -3418,21 +3126,21 @@ Value Search::YaneuraOuWorker::search(
     if (!ss->ttPv && depth < (seekMate ? 6 : 19) && eval >= beta && (!ttData.move || ttCapture)
         && !is_loss(beta) && !is_win(eval))
     {
-        Value futilityMult = std::min(45 + depth * 4, 85);
-        futilityMult -= 21 * !ss->ttHit;
+        Value futilityMult = std::min(45 + depth * 4, 87);
+        futilityMult -= 20 * !ss->ttHit;
 
         Value futilityMargin = futilityMult * depth
-                             - (2686 * improving + 362 * opponentWorsening) * futilityMult / 1024
-                             + std::abs(correctionValue) / 180600;
+                             - (2790 * improving + 316 * opponentWorsening) * futilityMult / 1024
+                             + std::abs(correctionValue) / 187260;
 
         if (eval - futilityMargin >= beta)
 #if STOCKFISH
-            return (661 * beta + 363 * eval) / 1024;
+            return (702 * beta + 322 * eval) / 1024;
 #else
         {
             // Keep the weights complementary when tuning the blend.
             // SPSAでは重みの合計を1024に保ち、混合によって評価値の範囲が広がるのを防ぐ。
-            const int betaWeight = 661;
+            const int betaWeight = 702;
             return (betaWeight * beta + (1024 - betaWeight) * eval) / 1024;
         }
 #endif
@@ -3443,9 +3151,9 @@ Value Search::YaneuraOuWorker::search(
     // Step 10. 検証探索を伴うnull move探索
     // -----------------------
 
-    //  🖊 evalがbetaを超えているので1手パスしてもbetaは超えそう。だからnull moveを試す
+    // 静的評価などの条件を満たすcut nodeでは、1手パスしてもbeta以上になるか試す。
     if (cutNode
-        && ss->staticEval + 50 * ss->priorNMPFailHigh >= beta - 16 * depth - 53 * improving + 378
+        && ss->staticEval + 50 * ss->priorNMPFailHigh >= beta - 14 * depth - 46 * improving + 368
         && !excludedMove
 #if STOCKFISH
         && pos.non_pawn_material(us)
@@ -3455,7 +3163,11 @@ Value Search::YaneuraOuWorker::search(
         && ss->ply >= nmpMinPly
         // Limit dynamic NMP reductions in deeply negative windows.
         // 深い負の探索窓では、評価差に応じたNMPの過大な削減を避ける。閾値は将棋用に調整する。
+#if STOCKFISH
+        && beta >= -2028
+#else
         && beta >= -2000
+#endif
     )
     {
         ASSERT_LV3((ss - 1)->currentMove != Move::null());
@@ -3465,9 +3177,19 @@ Value Search::YaneuraOuWorker::search(
         // 残り深さに基づくnull moveの動的な削減量。
         // 奇数番号のスレッドでは、削減を1手少なくする。
 
-        // Odd threads reduce one ply less; a large evaluation margin allows more reduction.
-        // 奇数スレッドは1手浅く削減し、評価値がbetaを大きく超える場合は削減を増やす。
-        Depth R = 7 + depth / 3 + std::max((ss->staticEval - beta) / 256, 0) - int(threadIdx & 1);
+        // Odd threads reduce one ply less; cap the evaluation margin's contribution near the root.
+        // 奇数スレッドは1手浅く削減し、ルート付近では評価差による追加削減を制限する。
+#if STOCKFISH
+        Depth R = 7 + depth / 3 + std::clamp((ss->staticEval - beta) / 261, 0, ss->ply / 2)
+                - int(threadIdx & 1);
+#else
+        // Scale the ply-dependent cap without tuning the basic reduction or its depth divisor.
+        // 基本削減量と深さの除数を固定し、plyに応じた上限の強さだけを調整する。
+        const int nmpPlyCapQ10 = 512;
+        Depth R = 7 + depth / 3
+                + std::clamp((ss->staticEval - beta) / 261, 0, ss->ply * nmpPlyCapQ10 / 1024)
+                - int(threadIdx & 1);
+#endif
         R -= seekMate * R / 2;
 
         // 💡  null moveなので、王手はかかっていなくて駒取りでもない。
@@ -3477,7 +3199,7 @@ Value Search::YaneuraOuWorker::search(
         //     ここでは現局面で手番側に王手がかかっていない = 直前の指し手(非手番側)は王手ではない ことがわかっている。
         //     do_null_move()は、この条件を満たす必要がある。
 
-        do_null_move(pos, st, ss);
+        do_null_move(pos, ss);
 
         Value nullValue = -search<NonPV>(pos, ss + 1, -beta, -beta + 1, depth - R, false);
 
@@ -3505,7 +3227,7 @@ Value Search::YaneuraOuWorker::search(
             // 深い探索では、plyがnmpMinPlyを超えるまでnull move枝刈りを無効化し、検証探索を行う。
             nmpMinPly = ss->ply + 3 * (depth - R) / 4;
 
-            // 📝 nullMoveせずに(現在のnodeと同じ手番で)同じ深さで探索しなおして本当にbetaを超えるか検証する。
+            // null moveせず、現在の局面をdepth - Rで再探索してbeta以上になるか検証する。
             //     cutNodeにしない。
 
             Value v = search<NonPV>(pos, ss, beta - 1, beta, depth - R, false);
@@ -3518,6 +3240,11 @@ Value Search::YaneuraOuWorker::search(
                 return nullValue;
             }
         }
+        // If the null move search only just failed low, a real move is likely
+        // to hold beta, so search the rest of the node one ply shallower.
+        // null moveのfail lowが小さいとき、残りの探索を1手浅くする。
+        else if (nullValue < beta && nullValue >= beta - 57 && depth >= 2)
+            depth--;
     }
 
 	// ここでimproving計算しなおす。
@@ -3551,23 +3278,16 @@ Value Search::YaneuraOuWorker::search(
     // 直前の手を（ほぼ）安全に枝刈りできます。
 
     // probCutに使うbeta値。
-    probCutBeta = beta + 224 - 61 * improving;
+    probCutBeta = beta + 242 - 66 * improving;
 
-	if (depth >= 3
-        && !is_decisive(beta)
-        // If value from transposition table is lower than probCutBeta, don't attempt
-        // probCut there
-        // 置換表から得た値が probCutBeta より低い場合は、そこで probCut を試みない
-        && !(is_valid(ttData.value) && ttData.value < probCutBeta))
+    // If value from transposition table is lower than probCutBeta, don't attempt
+    // probCut there
+    // 置換表から得た値が probCutBeta より低い場合は、そこで probCut を試みない。
+    if (depth >= 3 && !is_decisive(beta) && !(is_valid(ttData.value) && ttData.value < probCutBeta))
     {
         ASSERT_LV3(probCutBeta < VALUE_INFINITE && probCutBeta > beta);
 
-#if STOCKFISH
         MovePicker mp(pos, ttData.move, probCutBeta - ss->staticEval, &captureHistory);
-#else
-        MovePicker mp(pos, ttData.move, probCutBeta - ss->staticEval, &captureHistory,
-                      search_options.generate_all_legal_moves);
-#endif
 
         Depth      probCutDepth = depth - (improving ? 5 : 3);
 
@@ -3582,10 +3302,10 @@ Value Search::YaneuraOuWorker::search(
             if (move == excludedMove)
                 continue;
 
-            capture = pos.capture_stage(move);
-            assert(capture);
+            const bool capture = pos.capture_stage(move);
+            ASSERT_LV3(capture);
 
-            do_move(pos, move, st, pos.gives_check(move), capture, ss);
+            do_move(pos, move, pos.gives_check(move), capture, *ss);
 
             // Perform a preliminary qsearch to verify that the move holds
             // この指し手がよさげであることを確認するための予備的なqsearch
@@ -3624,7 +3344,7 @@ moves_loop:  // When in check, search starts here
     // Step 13. 小規模なProbCutの考え方
     // -----------------------
 
-    probCutBeta = beta + 416;
+    probCutBeta = beta + 404;
     if ((ttData.bound & BOUND_LOWER) && ttData.depth >= depth - 4 && ttData.value >= probCutBeta
         && !is_decisive(beta) && is_valid(ttData.value) && !is_decisive(ttData.value) && !seekMate)
         return probCutBeta;
@@ -3633,9 +3353,8 @@ moves_loop:  // When in check, search starts here
     // 🚀 moves loopに入る前の準備
     // -----------------------
 
-	// continuationHistory[0]  = Counter Move History    : ある指し手が指されたときの応手
-    // continuationHistory[1]  = Follow up Move History  : 2手前の自分の指し手の継続手
-    // continuationHistory[3]  = Follow up Move History2 : 4手前からの継続手
+    // contHist[i]は、i+1手前の指し手に対応するcontinuation historyを指す。
+    // MovePickerの指し手の採点に使用する。
 
     const PieceToHistory* contHist[] = {
       (ss - 1)->continuationHistory, (ss - 2)->continuationHistory, (ss - 3)->continuationHistory,
@@ -3643,16 +3362,11 @@ moves_loop:  // When in check, search starts here
 
 
     MovePicker mp(pos, ttData.move, depth, &mainHistory, &lowPlyHistory, &captureHistory, contHist,
-                  &sharedHistory, ss->ply
-#if !STOCKFISH
-                  ,
-                  search_options.generate_all_legal_moves
-#endif
-    );
+                  &sharedHistory, ss->ply);
 
     value = bestValue;
 
-	// 調べた指し手の数(合法手に限る)
+	// 除外手やルートの探索対象外を除く、合法な候補手の数。枝刈りされた手も含む。
     int moveCount = 0;
 
 	// -----------------------
@@ -3673,7 +3387,7 @@ moves_loop:  // When in check, search starts here
             continue;
 
         // At root obey the "searchmoves" option and skip moves not listed in Root
-        // Move List. In MultiPV mode we also skip PV moves that have been already
+        // Move List. In MultiPV mode we also skip PV moves that have already been
         // searched and those of lower "TB rank" if we are in a TB root position.
 
         // ルートで "searchmoves" オプションに従い、Root Move Listにリストされていない手をスキップします。
@@ -3686,7 +3400,7 @@ moves_loop:  // When in check, search starts here
         if (rootNode && !std::count(rootMoves.begin() + pvIdx, rootMoves.begin() + pvLast, move))
             continue;
 
-        // do_move()した指し手の数のインクリメント
+        // 除外手やrootの探索対象外を除いた候補を数える。後続の枝刈り前に加算する。
         ss->moveCount = ++moveCount;
 
 // 🤔 Stockfish本家のこの読み筋の出力、細かすぎるので時間をロスする。しないほうがいいと思う。
@@ -3710,14 +3424,10 @@ moves_loop:  // When in check, search starts here
         // 今回延長する残り探索深さ
         extension = 0;
 
-        // 今回捕獲する駒
-        capture    = pos.capture_stage(move);
-
-        // 今回移動させる駒(移動後の駒)
-        movedPiece = pos.moved_piece(move);
-
-        // 今回の指し手で王手になるかどうか
-        givesCheck = pos.gives_check(move);
+        // 捕獲の有無、王手の有無、移動後の駒
+        const bool  capture    = pos.capture_stage(move);
+        const bool  givesCheck = pos.gives_check(move);
+        const Piece movedPiece = pos.moved_piece(move);
 
         // Calculate new depth for this move
         // 今回の指し手に関して新しいdepth(残り探索深さ)を計算する。
@@ -3730,7 +3440,7 @@ moves_loop:  // When in check, search starts here
         // PVノードの削減量を小さくする。
         // この割引はaspiration windowの幅には依存しない。
         if (PvNode)
-            r -= 512;
+            r -= 532;
 
         // Increase reduction for ttPv nodes
         // (*Scaler) Larger values scale well.
@@ -3743,7 +3453,7 @@ moves_loop:  // When in check, search starts here
         //   長い持ち時間制限では、より大きい値のほうが望ましい
 
         if (ss->ttPv)
-            r += 1013;
+            r += 958;
 
         // -----------------------
         // Step 15. Pruning at shallow depths.
@@ -3755,11 +3465,11 @@ moves_loop:  // When in check, search starts here
 
         // 📊 【計測資料 7.】 浅い深さでの枝刈りを行なうときに王手がかかっていないことを条件に入れる/入れない
 
-        if (!rootNode
 #if STOCKFISH
-            && pos.non_pawn_material(us)
+        if (!rootNode && pos.non_pawn_material(us) && !is_loss(bestValue))
+#else
+        if (!rootNode && !is_loss(bestValue))
 #endif
-            && !is_loss(bestValue))
         {
             // Skip quiet moves if movecount exceeds our threshold
             // movecountが閾値を超えた場合、quietの手をスキップします
@@ -3775,21 +3485,26 @@ moves_loop:  // When in check, search starts here
 
             if (capture || givesCheck)
             {
+#if STOCKFISH
+                const Piece capturedPiece = pos.piece_on(move.to_sq());
+                const int   captHist =
+                  capture_entry(captureHistory, pos, move, pos.threats_by(ALL_PIECES));
+#else
+                const bool toAttacked = bool(pos.threats_by(ALL_PIECES) & move.to_sq());
                 Piece capturedPiece = pos.piece_on(move.to_sq());
-                int   captHist = captureHistory[movedPiece][move.to_sq()][type_of(capturedPiece)];
+                int   captHist = captureHistory[movedPiece][move.to_sq()][toAttacked][type_of(capturedPiece)];
+#endif
 
                 // Futility pruning for captures
                 // 駒を取る指し手に対するfutility枝刈り
 
-                if (!givesCheck && lmrDepth < 7)
+                if (!givesCheck && lmrDepth < 8)
                 {
-                    // 🤔 StockfishのPieceValue[]は、
-                    //     やねうら王ではCapturePieceValue[] + CapturePieceValue[capturedPiece]
-                    //       = CapturePieceValuePlusPromote()
-                    //     のほうがより正確な評価ではないか？
+                    // 🤔 StockfishのPieceValue[]より、捕獲価値に成りの増分も加えた値のほうが、
+                    //     より正確な評価ではないか？
 
-                    Value futilityValue = ss->staticEval + 218 + 223 * lmrDepth
-                                        + PieceValue[capturedPiece] + 131 * captHist / 1024;
+                    Value futilityValue = ss->staticEval + 234 + 238 * lmrDepth
+                                        + PieceValue[capturedPiece] + 117 * captHist / 1024;
 
                     if (futilityValue <= alpha)
                         continue;
@@ -3800,7 +3515,7 @@ moves_loop:  // When in check, search starts here
                 // 駒取りや王手に対するSEE（静的交換評価）に基づく枝刈り
 				// ステイルメイト（引き分け）を狙うために、最後の駒を犠牲にする手の枝刈りは避ける
 
-                int margin = 167 * depth + captHist * 34 / 1024;
+                int margin = 173 * depth + captHist * 33 / 1024;
 #if STOCKFISH
 				if ((alpha >= VALUE_DRAW || pos.non_pawn_material(us) != PieceValue[movedPiece])
 #else
@@ -3815,25 +3530,26 @@ moves_loop:  // When in check, search starts here
             }
             else if (!ss->followPV || !PvNode)
             {
-                int history = (*contHist[0])[movedPiece][move.to_sq()]
-                            + (*contHist[1])[movedPiece][move.to_sq()]
-                            + sharedHistory.pawn_entry(pos)[movedPiece][move.to_sq()];
+                int history = (961 * (*contHist[0])[movedPiece][move.to_sq()]
+                               + 923 * (*contHist[1])[movedPiece][move.to_sq()]
+                               + 1012 * sharedHistory.pawn_entry(pos)[movedPiece][move.to_sq()])
+                            / 1024;
 
                 // Continuation history based pruning
                 // Continuation historyに基づいた枝刈り(historyの値が悪いものに関してはskip)
 
-                if (history < -4097 * depth)
+                if (history < -4346 * depth)
                     continue;
 
-                history += 71 * mainHistory[us][move.raw()] / 32;
+                history += 69 * mainHistory[us][move.raw()] / 32;
 
 				// (*Scaler): Generally, lower divisors scale well
 				// （*Scaler）一般に、除数が小さいほど長い持ち時間でスケールしやすい。
 
-                lmrDepth += history / lmr_divisor(depth);
+                lmrDepth += lmr_history(history, depth);
 
                 Value futilityValue =
-                  ss->staticEval + 119 * lmrDepth + 90 * (ss->staticEval > alpha) + 164;
+                  ss->staticEval + 112 * lmrDepth + 86 * (ss->staticEval > alpha) + 152;
 
                 // Futility pruning: parent node
                 // (*Scaler): Generally, more frequent futility pruning scales well
@@ -3845,10 +3561,9 @@ moves_loop:  // When in check, search starts here
                 // 🤔 パラメーター調整の係数を調整したほうが良いのかも知れないが、
                 // 　  ここ、そんなに大きなEloを持っていないので、調整しても…。
 
-                if (!ss->inCheck && lmrDepth < 13 && futilityValue <= alpha)
+                if (!ss->inCheck && lmrDepth < 12 && futilityValue <= alpha)
                 {
-                    if (bestValue <= futilityValue && !is_decisive(bestValue)
-                        && !is_win(futilityValue))
+                    if (bestValue <= futilityValue && !is_win(futilityValue))
                         bestValue = futilityValue;
                     continue;
                 }
@@ -3926,7 +3641,8 @@ moves_loop:  // When in check, search starts here
 
             //  📍 このmargin値は評価関数の性質に合わせて調整されるべき。
 
-            Value singularBeta  = ttData.value - (59 + 66 * (ss->ttPv && !PvNode)) * depth / 63;
+            Value singularBeta =
+              ttData.value - (947 * depth + 970 * (ss->ttPv && !PvNode) * depth) / 1024;
             Depth singularDepth = newDepth / 2;
 
             // 💡 move(ttMove)の指し手を以下のsearch()での探索から除外。
@@ -3944,16 +3660,24 @@ moves_loop:  // When in check, search starts here
 
             if (value < singularBeta)
             {
-				int corrValAdj   = std::abs(correctionValue) / 210590;
-                int doubleMargin = -4 + 212 * PvNode - 182 * !ttCapture - corrValAdj
-                                 - 906 * ttMoveHistory / 116517 - (ss->ply > rootDepth) * 44;
-                int tripleMargin = 73 + 320 * PvNode - 218 * !ttCapture + 92 * ss->ttPv - corrValAdj
-                                 - (ss->ply > rootDepth) * 45;
+				int corrValAdj   = std::abs(correctionValue) / 201447;
+                int doubleMargin = -2 + 191 * PvNode - 161 * !ttCapture - corrValAdj
+                                 - 383 * ttMoveHistory / 32768 - (ss->ply > rootDepth) * 37;
+#if STOCKFISH
+                int tripleMargin = 70 + 267 * PvNode - 198 * !ttCapture + 79 * ss->ttPv - corrValAdj
+                                 - (ss->ply > rootDepth) * 42;
+#endif
 
                 // 📝 2重延長を制限して探索の組合せ爆発を回避する必要がある。
 
+#if STOCKFISH
                 extension =
                     1 + (value < singularBeta - doubleMargin) + (value < singularBeta - tripleMargin);
+#else
+                // 🌈 No triple extensions in shogi: with the larger branching factor
+                //    they are detrimental (about +20 Elo without them).
+                extension = 1 + (value < singularBeta - doubleMargin);
+#endif
 
                 depth++;
             }
@@ -3986,14 +3710,14 @@ moves_loop:  // When in check, search starts here
 
             else if (value >= beta && !is_decisive(value))
             {
-                ttMoveHistory << -424 - 107 * depth;
+                ttMoveHistory << -396 - 102 * depth;
 
                 if (!ss->inCheck && value > ss->staticEval)
                 {
                     const int bonus =
-                      std::clamp(int(value - ss->staticEval) * 664 / 1024,
+                      std::clamp(int(value - ss->staticEval) * 704 / 1024,
                                  -CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
-                    update_correction_history(pos, ss, *this, bonus);
+                    update_correction_history(pos, ss, *this, 1098 * bonus / 1024);
                 }
                 return value;
             }
@@ -4031,7 +3755,7 @@ moves_loop:  // When in check, search starts here
         // -----------------------
 
 		// 指し手で1手進める
-        do_move(pos, move, st, givesCheck, capture, ss);
+        do_move(pos, move, givesCheck, capture, *ss);
 
         // Add extension to new depth
         // 求まった延長する手数を新しいdepthに加算
@@ -4043,90 +3767,102 @@ moves_loop:  // When in check, search starts here
         // Step 18. 遅い指し手の削減量／延長量を計算し、適用する（LMR）
         // -----------------------
 
-        // Decrease reduction for PvNodes (*Scaler)
-        // Pv Nodesに対してreductionを減らす(*Scaler)
+        if (PvNode || depth > 1)
+        {
+            // Decrease reduction for PvNodes (*Scaler)
+            // Pv Nodesに対してreductionを減らす(*Scaler)
 
-		if (ss->ttPv)
-            r -= 2819 + PvNode * 973 + (ttData.value > alpha) * 905
-               + (ttData.depth >= depth) * (935 + cutNode * 959);
+            if (ss->ttPv)
+                r -= 3188 + PvNode * 986 + (is_valid(ttData.value) && ttData.value > alpha) * 889
+                   + (ttData.depth >= depth) * (834 + cutNode * 933);
 
-        // These reduction adjustments have no proven non-linear scaling
-        // これらの減少量調整には、非線形スケーリングの有効性が証明されていません
+            // These reduction adjustments have no proven non-linear scaling
+            // これらの減少量調整には、非線形スケーリングの有効性が証明されていません
 
-        // Base reduction offset to compensate for other tweaks
-        // 他の調整を補償する、削減量の基準オフセット。
-        r += 691;
+            // Base reduction offset to compensate for other tweaks
+            // 他の調整を補償する、削減量の基準オフセット。
+            r += 696;
 
-        r -= moveCount * 65;
-        r -= std::abs(correctionValue) / 25600;
+            r -= moveCount * 70;
+            r -= std::abs(correctionValue) / 25622;
 
-        // Increase reduction for cut nodes
-        // カットノードのreductionを増やす
+            // Increase reduction for cut nodes
+            // カットノードのreductionを増やす
 
-		/*
-			💡 cut nodeにおいてhistoryの値が悪い指し手に対してはreduction量を増やす。
-			    PVnodeではIID時でもcutNode == trueでは呼ばないことにしたので、
-			        if (cutNode)という条件式は暗黙に && !PvNode を含む。
+            /*
+                💡 cut nodeにおいてhistoryの値が悪い指し手に対してはreduction量を増やす。
+                    PVnodeではIID時でもcutNode == trueでは呼ばないことにしたので、
+                        if (cutNode)という条件式は暗黙に && !PvNode を含む。
 
-			📊 【計測資料 18.】cut nodeのときにreductionを増やすかどうか。
-		*/
+                📊 【計測資料 18.】cut nodeのときにreductionを増やすかどうか。
+            */
 
-        if (cutNode)
-            r += 3611 + 985 * !ttData.move;
+            if (cutNode)
+                r += 4267 + 1031 * !ttData.move;
 
-        // Increase reduction if ttMove is a capture
-        // ttMove が捕獲する指し手なら、reductionを増やす
+            // Increase reduction if ttMove is a capture
+            // ttMove が捕獲する指し手なら、reductionを増やす
 
-        if (ttCapture)
-            r += 1054;
+            if (ttCapture)
+                r += 1057;
 
-        // Increase reduction if next ply has a lot of fail high
-        // 次の手でfail highが多い場合、reductionを増やす
+            // Increase reduction if next ply has a lot of fail high
+            // 次の手でfail highが多い場合、reductionを増やす
 
-        if ((ss + 1)->cutoffCnt > 1)
-            r += 251 + 1124 * ((ss + 1)->cutoffCnt > 2) + 1042 * allNode;
+            if ((ss + 1)->cutoffCnt > 1)
+                r += 257 + 1061 * ((ss + 1)->cutoffCnt > 2) + 1154 * allNode;
 
-        // For first picked move (ttMove) reduce reduction
-        // 最初に選ばれた指し手（ttMove）ではreductionを減らす
+            // For first picked move (ttMove) reduce reduction
+            // 最初に選ばれた指し手（ttMove）ではreductionを減らす
 
-        else if (move == ttData.move)
-            r -= 2179;
+            else if (move == ttData.move)
+                r -= 1909;
 
-        if (capture)
-            ss->statScore = 863 * int(PieceValue[pos.captured_piece()]) / 128
-                          + captureHistory[movedPiece][move.to_sq()][type_of(pos.captured_piece())];
-        else
-            ss->statScore =
-              (2252 * mainHistory[us][move.raw()] + 1126 * (*contHist[0])[movedPiece][move.to_sq()]
-               + 1093 * (*contHist[1])[movedPiece][move.to_sq()])
-              / 1024;
+#if STOCKFISH
+            if (capture)
+                ss->statScore =
+                  (973 * int(PieceValue[pos.captured_piece()]) + 124 * *ss->captureEntry) / 128;
+#else
+            if (capture)
+                ss->statScore =
+                  (973 * int(PieceValue[pos.captured_piece()])
+                   + 124 * captureHistory[movedPiece][move.to_sq()][ss->captureToAttacked][type_of(pos.captured_piece())])
+                  / 128;
+#endif
+            else
+                ss->statScore =
+                  (2236 * mainHistory[us][move.raw()] + 1160 * (*contHist[0])[movedPiece][move.to_sq()]
+                   + 1082 * (*contHist[1])[movedPiece][move.to_sq()])
+                  / 1024;
 
-        // Decrease/increase reduction for moves with a good/bad history
-        // 良い/悪い履歴を持つ手に対して、reductionを減らす/増やす
+            // Decrease/increase reduction for moves with a good/bad history
+            // 良い/悪い履歴を持つ手に対して、reductionを減らす/増やす
 
-        r -= ss->statScore * 428 / 4096;
+            r -= ss->statScore * 429 / 4096;
 
-        // Reduce less when a quiet move must recover a deficit against alpha.
-        // quietな手ではalphaと評価値の差も削減量に反映する。決着値は除外する。
-        if (!capture && !is_decisive(alpha))
-            r += 3 * std::clamp(alpha - eval, -64, 96);
+            // Reduce less when a quiet move must recover a deficit against alpha.
+            // quietな手ではalphaと評価値の差も削減量に反映する。決着値は除外する。
+            if (!capture && !is_decisive(alpha))
+                r += 3 * std::clamp(alpha - eval, -64, 96);
 
-        // Scale up reductions for expected ALL nodes
-        // ALLノードと見込まれるノードでは、削減量を増やす。
-        if (allNode)
-            r += r * 276 / (256 * depth + 268);
+            // Scale up reductions for expected ALL nodes
+            // ALLノードと見込まれるノードでは、削減量を増やす。
+            if (allNode)
+                r += r * 268 / (256 * depth + 286);
 
-		// -----------------------
-		/*
-			📓 reduction(削減)とは、depthを減らした探索のこと。
-		        late move(遅い指し手)とは、このnodeでMovePickerで生成されたのが、あとのほうの指し手のこと。
-		        Late Move Reductionは、遅い指し手の削減を意味していて、LMRと略される。
-		*/
+            // -----------------------
+            /*
+                📓 reduction(削減)とは、depthを減らした探索のこと。
+                    late move(遅い指し手)とは、このnodeでMovePickerで生成されたのが、あとのほうの指し手のこと。
+                    Late Move Reductionは、遅い指し手の削減を意味していて、LMRと略される。
+            */
 
-        // When seeking a mate, reduce non-checking moves more and checking moves less
-        // 詰み探索モードでは、王手でない手の削減を増やし、王手の削減を減らす。
-        if (seekMate && r > 0)
-            r += (givesCheck ? -r : r) / 4;
+            // When seeking a mate, reduce non-checking moves more and checking moves less
+            // 詰み探索モードでは、王手でない手の削減を増やし、王手の削減を減らす。
+            if (seekMate && r > 0)
+                r += (givesCheck ? -r : r) / 4;
+
+        }
 
         // Apply the computed LMR
         // 計算したLMRを適用する。
@@ -4168,8 +3904,8 @@ moves_loop:  // When in check, search starts here
                 // LMRの結果に基づいて完全な探索深さを調整します -
                 // 結果が十分に良ければ深く探索し、十分に悪ければ浅く探索します。
 
-                const bool doDeeperSearch    = d < newDepth && value > bestValue + 48;
-                const bool doShallowerSearch = value < bestValue + 9;
+                const bool doDeeperSearch    = d < newDepth && value > bestValue + 58;
+                const bool doShallowerSearch = value < bestValue + 8;
 
                 newDepth += doDeeperSearch - doShallowerSearch;
 
@@ -4179,7 +3915,7 @@ moves_loop:  // When in check, search starts here
                 // Post LMR continuation history updates
                 // LMR後のcontinuation historyの更新
 
-                update_continuation_histories(ss, movedPiece, move.to_sq(), 1426);
+                update_continuation_histories(ss, movedPiece, move.to_sq(), 1305);
             }
         }
 
@@ -4194,13 +3930,13 @@ moves_loop:  // When in check, search starts here
             // ttMoveが存在しない場合、削減を増やします。
 
             if (!ttData.move)
-                r += 1057;
+                r += 1244;
 
             // If expected reduction is high, we reduce search depth here
             // 予想される削減量が大きい場合は、ここで探索深さを減らす。
 
 			value = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha,
-                                   newDepth - (r > 4628) - (r > 5772 && newDepth > 2), !cutNode);
+                                   newDepth - (r > 5114) - (r > 5309 && newDepth > 2), !cutNode);
 		}
 
         // Step 20. For PV nodes only, do a full PV search on the first move
@@ -4221,15 +3957,15 @@ moves_loop:  // When in check, search starts here
             (ss + 1)->pv = &pv;
             (ss + 1)->pv->clear();
 
-            // Extend move from transposition table if we are about to dive
-            // into qsearch. Decisive score handling improves mate finding
-            // and retrograde analysis.
-            // qsearchへ入る直前なら、置換表の手を延長する。
+            // Extend 1-move PVs and moves from transposition table if we are
+            // about to dive into qsearch. Decisive score handling improves
+            // mate finding and retrograde analysis.
+            // qsearchへ入る直前なら、1手だけの読み筋や置換表の手を延長する。
             // 決着値の扱いを考慮することで、詰みの発見や逆向きの解析を改善する。
-
-			if (move == ttData.move
-                && ((is_valid(ttData.value) && is_decisive(ttData.value) && ttData.depth > 0)
-                    || ttData.depth > 1))
+            if (rootNode
+                || (move == ttData.move
+                    && ((is_valid(ttData.value) && is_decisive(ttData.value) && ttData.depth > 0)
+                        || ttData.depth > 1)))
                 newDepth = std::max(newDepth, 1);
 
 			// 📝 full depthで探索するときはcutNodeにしてはいけない。
@@ -4268,10 +4004,11 @@ moves_loop:  // When in check, search starts here
 			/*
 				📓
 					effort           : このRootMoveのために探索したnode数
-					averageScore     : rootの平均スコア。
-					meanSquaredScore : rootの二乗平均スコア。
+					averageScore     : この指し手のスコアの移動平均。
+					meanSquaredScore : 符号付き二乗値score * abs(score)の移動平均。
 
-					これらは、aspiration searchのときにもう一回iterationが回るかの判定に用いる。
+					スコアの移動平均はaspiration windowの中心と幅に用いる。
+					effortは最善手への探索集中度による時間配分などに用いる。
 			*/
 
             // rootでこのRootMovesの指し手に対して探索したnode数を加算。
@@ -4388,8 +4125,8 @@ moves_loop:  // When in check, search starts here
         // 現在の最善手と同じ評価値の別の手があるとき、betaは超えない範囲で
         // alphaをわずかに超えたことにし、ときどきその手を最善手へ昇格させる。
 
-        int inc = (value == bestValue && ss->ply + 2 >= rootDepth && (int(nodes) & 14) == 0
-                   && !is_win(std::abs(value) + 1));
+        int inc = value == bestValue && ss->ply + 2 >= rootDepth && (int(nodes) & 14) == 0
+               && !is_win(std::abs(value) + 1);
 
         if (value + inc > bestValue)
         {
@@ -4425,8 +4162,8 @@ moves_loop:  // When in check, search starts here
                 // Reduce other moves if we have found at least one score improvement
                 // 少なくとも1つのスコアの改善が見られた場合、他の手(の探索深さ)を削減します。
 
-                if (depth > 2 && depth < 14 && !is_decisive(value))
-                    depth -= 2;
+                if (depth > 3 && depth < 12 && !is_decisive(value))
+                    depth -= 3;
 
 				ASSERT_LV3(depth > 0);
                 alpha = value;  // Update alpha! Always alpha < beta
@@ -4453,11 +4190,11 @@ moves_loop:  // When in check, search starts here
       // whileループの終わり。
 
 	// -----------------------
-    // Step 23. Check for mate and stalemate, otherwise update bestmove/countermove stats
-    // Step 23. 詰み・ステイルメイトを確認し、それ以外は最善手／応手の統計を更新する
+    // Step 23. Check for mate and stalemate, otherwise update best move and history stats
+    // Step 23. 詰み・ステイルメイトを確認し、それ以外は最善手と履歴の統計を更新する
     // -----------------------
 
-	// このStockfishのassert、合法手を生成しているので重すぎる。良くない。
+    // 合法手の全生成を伴うため、徹底調査時のみ検査する。
     ASSERT_LV5(moveCount || !ss->inCheck || excludedMove || !MoveList<LEGAL_ALL>(pos).size());
 
     // Adjust best value for fail high cases
@@ -4472,6 +4209,7 @@ moves_loop:  // When in check, search starts here
     // すべての合法手を探索済みなので、合法手がなければ詰みかステイルメイトである。
     // singular extensionの除外探索中なら、単にfail lowのスコアを返す。
     // 将棋ではステイルメイトも負けとして扱う。
+    // betaカットオフ時は全手を探索していないが、その場合moveCountは0ではない。
 
 	// ⚠ Stockfishでは、ここのコードは以下のようになっているが、これは、
     //     自玉に王手がかかっておらず指し手がない場合は、stalemateで引き分けだから。
@@ -4494,16 +4232,16 @@ moves_loop:  // When in check, search starts here
 
 	else if (bestMove)
     {
-        // 💡 quietな(駒を捕獲しない)best moveなのでkillerとhistoryとcountermovesを更新する。
+        // bestMoveがquietか捕獲手かに応じて、探索した手の履歴を更新する。
 
-        update_all_stats(pos, ss, *this, bestMove, prevSq, quietsSearched, capturesSearched, depth,
-                         ttData.move);
+        update_all_stats(pos, ss, *this, bestMove, prevSq, quietsSearched, capturesSearched,
+                         depth + (!ss->inCheck && ss->staticEval <= bestValue), ttData.move);
         if (!PvNode)
-            ttMoveHistory << (bestMove == ttData.move ? 805 : -787);
+            ttMoveHistory << (bestMove == ttData.move ? 948 : -786);
     }
 
-    // Bonus for prior quiet countermove that caused the fail low
-    // fail lowを引き起こした1手前のquiet countermoveに対するボーナス
+    // Bonus for the prior quiet move that caused the fail low
+    // fail lowを引き起こした1手前のquiet手に対するボーナス
 
 	/*
 		📓 bestMoveがない == fail lowしているケースなので、
@@ -4513,38 +4251,42 @@ moves_loop:  // When in check, search starts here
 	*/
     else if (!priorCapture && prevSq != SQ_NONE)
     {
-        int bonusScale = -241;
-        bonusScale -= (ss - 1)->statScore / 98;
-        bonusScale += std::min(59 * depth, 420);
-        bonusScale += 186 * ((ss - 1)->moveCount > 9);
-        bonusScale += 142 * (!ss->inCheck && bestValue <= ss->staticEval - 106);
-        bonusScale += 159 * (!(ss - 1)->inCheck && bestValue <= -(ss - 1)->staticEval - 68);
+        int bonusScale = -235;
+        bonusScale -= (ss - 1)->statScore / 109;
+        bonusScale += std::min(59 * depth, 431);
+        bonusScale += 200 * ((ss - 1)->moveCount > 8);
+        bonusScale += 152 * (!ss->inCheck && bestValue <= ss->staticEval - 111);
+        bonusScale += 153 * (!(ss - 1)->inCheck && bestValue <= -(ss - 1)->staticEval - 64);
 
         bonusScale = std::max(bonusScale, 0);
 
         // scaledBonus ranges from 0 to roughly 2.3M, overflows happen for
         // multipliers larger than 900
         // scaledBonusはおよそ0〜230万で、900を超える乗数では桁あふれが起きる。
-        const int scaledBonus = std::min(150 * depth - 85, 1337) * bonusScale;
+        const int scaledBonus = std::min(148 * depth - 83, 1217) * bonusScale;
 
         update_continuation_histories(ss - 1, pos.piece_on(prevSq), prevSq,
-                                      scaledBonus * 263 / 16384);
+                                      scaledBonus * 286 / 16384);
 
-        mainHistory[~us][((ss - 1)->currentMove).raw()] << scaledBonus * 215 / 32768;
+        mainHistory[~us][(ss - 1)->currentMove.raw()] << scaledBonus * 212 / 32768;
 
-        if (type_of(pos.piece_on(prevSq)) != PAWN && ((ss - 1)->currentMove).type_of() != PROMOTION)
-            sharedHistory.pawn_entry(pos)[pos.piece_on(prevSq)][prevSq] << scaledBonus * 324 / 8192;
+        if (type_of(pos.piece_on(prevSq)) != PAWN && (ss - 1)->currentMove.type_of() != PROMOTION)
+            sharedHistory.pawn_entry(pos)[pos.piece_on(prevSq)][prevSq] << scaledBonus * 329 / 8192;
     }
 
-    // Bonus for prior capture countermove that caused the fail low
-    // 前のfail lowを引き起こしたcapture countermoveに対するボーナス
+    // Bonus for the prior capture that caused the fail low
+    // fail lowを引き起こした1手前の捕獲手に対するボーナス
 
     else if (prevSq != SQ_NONE)
     {
-        assert(priorCapture);
+        ASSERT_LV3(priorCapture);
+#if STOCKFISH
+        *(ss - 1)->captureEntry << 847;
+#else
         Piece capturedPiece = pos.captured_piece();
-        assert(capturedPiece != NO_PIECE);
-        captureHistory[pos.piece_on(prevSq)][prevSq][type_of(capturedPiece)] << 1018;
+        ASSERT_LV3(capturedPiece != NO_PIECE);
+        captureHistory[pos.piece_on(prevSq)][prevSq][(ss - 1)->captureToAttacked][type_of(capturedPiece)] << 847;
+#endif
     }
 
     // ⚠ 将棋ではtable probeを使っていないので、maxValueは使わない。
@@ -4557,7 +4299,7 @@ moves_loop:  // When in check, search starts here
     // If no good move is found and the previous position was ttPv, then the previous
     // opponent move is probably good and the new position is added to the search tree.
 
-	// もし良い指し手が見つからず(bestValueがalphaを更新せず)、前の局面はttPvを選んでいた場合は、
+	// bestValueが現在のalpha以下で、前の局面がttPvだった場合は、
     // 前の相手の手がおそらく良い手であり、新しい局面が探索木に追加される。
     // (ttPvをtrueに変更してTTEntryに保存する)
 
@@ -4574,19 +4316,9 @@ moves_loop:  // When in check, search starts here
     // 静的評価はcorrection historyで補正する前の値を保存する。
 
 	/*
-		📓 betaを超えているということはbeta cutされるわけで残りの指し手を調べていないから
-			真の値はまだ大きいと考えられる。
-
-			すなわち、このとき値は下界と考えられるから、BOUND_LOWER。
-			さもなくば、(PvNodeなら)枝刈りはしていないので、
-			これが正確な値であるはずだから、BOUND_EXACTを返す。
-
-			また、PvNodeでないなら、枝刈りをしているので、これは正確な値ではないから、
-			BOUND_UPPERという扱いにする。
-
-			ただし、指し手がない場合は、詰まされているスコアなので、これより短い/長い手順の
-			詰みがあるかも知れないから、すなわち、スコアは変動するかも知れないので、
-			BOUND_UPPERという扱いをする。
+		📓 beta以上なら下界としてBOUND_LOWERを保存する。
+			それ以外では、PV nodeでbestMoveがある場合にBOUND_EXACT、
+			それ以外の場合にBOUND_UPPERを保存する。
 	*/
 
     if (!excludedMove && !(rootNode && pvIdx))
@@ -4599,18 +4331,18 @@ moves_loop:  // When in check, search starts here
 
     // Adjust correction history if the best move is not a capture and
     // the error direction matches whether we are above/below bounds.
-	// 最善手がキャプチャ（駒取り）でない場合、
-	// かつ誤差の方向が上限／下限を超えているかどうかと一致する場合には、
-	// 補正履歴(correction history)を調整する。
+    // 最善手がキャプチャ（駒取り）でない場合、
+    // かつ誤差の方向が上限／下限を超えているかどうかと一致する場合には、
+    // 補正履歴(correction history)を調整する。
 
-	if (!ss->inCheck && !(bestMove && pos.capture(bestMove))
+    if (!ss->inCheck && !(bestMove && pos.capture(bestMove))
         && (bestValue > ss->staticEval) == bool(bestMove))
     {
         auto bonus =
-          std::clamp(int(bestValue - ss->staticEval) * depth * (bestMove ? 12 : 17) / 128,
+          std::clamp(int(bestValue - ss->staticEval) * depth * (bestMove ? 12 : 19) / 128,
                      -CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
 
-        update_correction_history(pos, ss, *this, 1069 * bonus / 1024);
+        update_correction_history(pos, ss, *this, 1057 * bonus / 1024);
     }
 
 	// 👉 qsearch()内の末尾にあるassertの文の説明を読むこと。
@@ -4628,7 +4360,7 @@ moves_loop:  // When in check, search starts here
 // See https://www.chessprogramming.org/Horizon_Effect
 // and https://www.chessprogramming.org/Quiescence_Search
 
-// 静止関数。これはメインの探索関数から深さ0で呼び出されるか、さらに深さを減らしながら再帰的に呼び出される。
+// 静止探索。メイン探索の残り深さが0以下になると移行し、必要な手を再帰的に探索する。
 // depth <= 0 の場合、本来は静的評価だけを使う「べき」だが、戦術的な手が静的評価を惑わせることがある。
 // この地平線効果に対抗するため、戦術的な手だけを対象としたこの静止探索を実装している。
 // 現在のqsearchにはdepth引数はなく、静止探索への移行後は再帰的に呼び出す。
@@ -4641,7 +4373,7 @@ template<NodeType nodeType>
 // PSV変換ではTTの読取無効化を再帰先にも引き継ぐ（f898bc64）。
 template<NodeType nodeType, bool ReadTT>
 #endif
-Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta) {
+Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta) {
 
     // 将棋では持ち駒による連続王手が長く続くことがある。
     // 現在のMovePickerは、王手中は王手回避手を、それ以外は捕獲手を生成する。
@@ -4683,7 +4415,6 @@ Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Va
     PVMoves pv;
 
     // make_move()のときに必要
-    StateInfo st;
 
     // この局面のhash key
 	Key posKey;
@@ -4696,11 +4427,6 @@ Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Va
     // value			: 現在のmoveに対する探索スコア
     // futilityBase		: futility pruningの基準となる値
     Value bestValue, value, futilityBase;
-
-    // pvHit			: 置換表から取り出した指し手が、PV nodeでsaveされたものであった。
-    // givesCheck		: MovePickerから取り出した指し手で王手になるか
-    // capture          : 駒を捕獲する指し手か
-    bool pvHit, givesCheck, capture;
 
     // このnodeで何手目の指し手であるか
     int moveCount;
@@ -4734,21 +4460,26 @@ Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Va
         evaluated = true;
         return this->evaluate(pos);
     };
-    auto do_move = [&](Position& pos, Move move, StateInfo& st, bool givesCheck, bool capture, Stack* ss) {
+    auto do_move = [&](Position& pos, Move move, bool givesCheck, bool capture, Stack& ss) {
         if (!evaluated)
         {
             evaluated = true;
+            #if defined(EVAL_NNUE)
+            Eval::evaluate_with_no_return(network[numaAccessToken], pos, accumulatorStack, refreshTable);
+#elif defined(EVAL_KPPT) || defined(EVAL_KPP_KKPT)
+            Eval::evaluate_with_no_return(pos, accumulatorStack);
+#else
             Eval::evaluate_with_no_return(pos);
+#endif
         }
-        this->do_move(pos, move, st, givesCheck, capture, ss);
+        this->do_move(pos, move, givesCheck, capture, ss);
     };
 #endif
 #endif
 
-#if STOCKFISH
-#else
+#if !STOCKFISH
     // やねうら王探索で追加した思考エンジンオプション
-    auto& search_options = main_manager()->search_options;
+    auto& search_options = searchOptions;
 #endif
 
     // Used to send selDepth info to GUI (selDepth counts from 1, ply from 0)
@@ -4805,18 +4536,19 @@ Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Va
 	        return value_from_tt(draw_value(draw_type, us), ss->ply);
     }
 
-// TODO : あとで検討する。
-#if 0
-	// 16手以内の循環になってないのにqsearchで16手も延長している場合、
-    // 置換表の指し手だけで長い循環になっている可能性が高く、
-    // これは引き分け扱いにしてしまう。
-    if (depth <= -16)
-        return draw_value(REPETITION_DRAW, us);
-#endif
+    // TODO: qsearchで長い循環が生じた場合の扱いを検討する。
+    // 以前は、16手以内の循環にならずにqsearchが16手以上続く場合、
+    // 置換表の指し手による長い循環とみなして引き分けにする案があった。
+    // 現在のqsearchはdepthを受け取らないため、判定方法の再検討が必要。
 
-    // 最大手数の到達
-    if (ss->ply >= MAX_PLY || pos.game_ply() > search_options.max_moves_to_draw)
+    if (ss->ply >= MAX_PLY)
         return draw_value(REPETITION_DRAW, us) + value_draw(nodes);
+
+    // 本探索と同様、最後の許容手での詰みを手数上限の引き分けより優先する。
+    // 通常の局面では追加の合法手生成を行わない。
+    if (pos.game_ply() > search_options.max_moves_to_draw)
+        return pos.is_mated() ? mated_in(ss->ply)
+                             : draw_value(REPETITION_DRAW, us) + value_draw(nodes);
 
 #endif
 
@@ -4828,26 +4560,32 @@ Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Va
     // -----------------------
 
     posKey                         = pos.key();
+#if STOCKFISH
+    auto [ttHit, ttData, ttWriter] = tt.probe(posKey);
+#else
     auto [ttHit, ttData, ttWriter] = tt.probe(posKey, pos);
+#endif
 
 #if !STOCKFISH
+    // TTを参照しない探索でも、非ヒット時のTTDataは空にする。
     if constexpr (!ReadTT)
+    {
         ttHit = false;
+        ttData = TTData{Move::none(), VALUE_NONE, VALUE_NONE, DEPTH_NONE, BOUND_NONE, false};
+    }
 #endif
 
     // Need further processing of the saved data
     // 保存されたデータのさらなる処理が必要です
 
-    ss->ttHit   = ttHit;
-    ttData.move = ttHit ? ttData.move : Move::none();
+    ASSERT_LV3(ttHit || (ttData.move == Move::none() && ttData.value == VALUE_NONE));
+    ss->ttHit = ttHit;
 
-    ttData.value =
 #if STOCKFISH
-      ttHit ? value_from_tt(ttData.value, ss->ply , pos.rule50_count()) : VALUE_NONE;
+    ttData.value = value_from_tt(ttData.value, ss->ply, pos.rule50_count());
 #else
-      ttHit ? value_from_tt(ttData.value, ss->ply ) : VALUE_NONE;
-#endif      
-    pvHit = ttHit && ttData.is_pv;
+    ttData.value = value_from_tt(ttData.value, ss->ply);
+#endif
 
     // 📌 やねうら王では置換表に先後間違えて書き出すバグを生じうるので、このassert追加する。
     ASSERT_LV3(pos.legal_promote(ttData.move));
@@ -4860,9 +4598,9 @@ Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Va
 		    PVでは置換表の指し手では枝刈りしない(前回evaluateした値は使える)
 	*/
 
-    if (!PvNode && ttData.depth >= DEPTH_QS
-        && is_valid(ttData.value)  // Can happen when !ttHit or when access race in probe()
-        // 置換表から取り出したときに他スレッドが値を潰している可能性がありうる
+    // Can happen when !ttHit or when access race in probe()
+    // TTにヒットしなかった場合や、読み出し中に他スレッドが値を書き換えた場合は無効値になり得る。
+    if (!PvNode && ttData.depth >= DEPTH_QS && is_valid(ttData.value)
         && (ttData.bound & (ttData.value >= beta ? BOUND_LOWER : BOUND_UPPER)))
         /*
 				💡 ↑ここは、↓この意味。
@@ -4871,14 +4609,45 @@ Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Va
 			*/
         return ttData.value;
     /*
-			📓 ttData.valueが下界(真の評価値はこれより大きい)もしくはジャストな値で、
-			    かつttData.value >= beta超えならbeta cutできる。
-
-				ttData.valueが上界(真の評価値はこれより小さい)だが、
-				tte->depth()のほうがdepthより深ければ
-				より深い探索結果として十分信頼できるので、
-				この値を信頼して、この値でreturnして良い。
+			📓 TTの深さがDEPTH_QS以上で値が有効な場合、
+			    値がbeta以上なら下界、beta未満なら上界を持つエントリーでカットする。
+			    BOUND_EXACTは下界と上界の両方を含むため、どちらでも使える。
 		*/
+
+#if !STOCKFISH
+    // TTに通常手がなければ、PV・non-PVともに点数制の宣言勝ちを確認する。
+    // non-PVの保存済み勝ちスコアは上のTTカットで返る。PVではMOVE_WINを再確認する。
+    if (!ttData.move || ttData.move == Move::win())
+    {
+        move = pos.DeclarationWin();
+        if (move == Move::win())
+        {
+            bestValue = mate_in(ss->ply + 1);
+            ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ttData.is_pv, BOUND_EXACT,
+                           DEPTH_QS, move, VALUE_NONE, tt.generation());
+            return bestValue;
+        }
+
+        // トライルールが返す通常手は、ここでは終局マーカーとして扱わない。
+        if (ttData.move == Move::win())
+        {
+            ttData.move  = Move::none();
+            ttData.value = VALUE_NONE;
+            ttData.eval  = VALUE_NONE;
+            ttHit = ss->ttHit = false;
+            ttData.is_pv = false;
+        }
+    }
+    // PVではTT値だけでカットせず、1手詰めのスコアがある通常手を実際に探索する。
+    const bool ttMate = PvNode && ttData.move.is_ok()
+                     && ttData.value == mate_in(ss->ply + 1);
+
+    // トライの勝ちは子局面の詰み判定では確認できないので、着手前に確認する。
+    // 通常の入玉ルールではDeclarationWin()を追加で呼ばない。
+    if (ttMate && search_options.enteringKingRule == EKR_TRY_RULE
+        && pos.DeclarationWin() == ttData.move)
+        return mate_in(ss->ply + 1);
+#endif
 
     // -----------------------
     // Step 4. Static evaluation of the position
@@ -4945,8 +4714,8 @@ Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Va
             //  🌈 一手詰め判定
             // -----------------------
 
-            // 置換表にhitした場合は、すでに詰みを調べたはずなので
-            // 置換表にhitしなかったときにのみ調べる。
+            // 王手されておらずTTにヒットしなかった場合に、1手詰めを調べる。
+            // TTヒット時はここでmate_1ply()を呼ばない。
 
 			ASSERT_LV3(!ss->inCheck && !ss->ttHit);
             if (true)
@@ -4969,7 +4738,8 @@ Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Va
 						//     置換表に保存する価値はない可能性があるが。
 						// 💡 [2025/10/6] SPSAした結果、この処理は入れたほうが良いということがわかった。
 
-						ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv, BOUND_EXACT, DEPTH_QS, move,
+                        // qsearchではss->ttPvを更新しないため、現在のTT情報のPVフラグを使う。
+						ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ttData.is_pv, BOUND_EXACT, DEPTH_QS, move,
                                        unadjustedStaticEval, tt.generation());
 
                     }
@@ -4999,9 +4769,9 @@ Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Va
 
         if (bestValue >= beta)
         {
-            assert(!is_decisive(bestValue));
+            ASSERT_LV3(!is_decisive(bestValue));
 #if STOCKFISH
-            bestValue = (441 * bestValue + 583 * beta) / 1024;
+            bestValue = (478 * bestValue + 546 * beta) / 1024;
 #else
             const int standPatWeight = 441;
             bestValue = (standPatWeight * bestValue + (1024 - standPatWeight) * beta) / 1024;
@@ -5024,7 +4794,7 @@ Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Va
         // 💡 futilityの基準となる値をbestValueにmargin値を加算したものとして、
         //     これを下回るようであれば枝刈りする。
 
-        futilityBase = ss->staticEval + 328;
+        futilityBase = ss->staticEval + 316;
 
     }
 
@@ -5038,7 +4808,7 @@ Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Va
     //     searchから呼び出された場合、直前の指し手がMove::null()であることがありうる。
 	//     この場合、SQ_NONEを設定する。
 
-    Square prevSq = ((ss - 1)->currentMove).is_ok() ? ((ss - 1)->currentMove).to_sq() : SQ_NONE;
+    Square prevSq = (ss - 1)->currentMove.is_ok() ? (ss - 1)->currentMove.to_sq() : SQ_NONE;
 
     // Initialize a MovePicker object for the current position, and prepare
     // to search the moves. We presently use two stages of move generator in
@@ -5049,12 +4819,7 @@ Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Va
     // 有効なTT手は、捕獲手でなくても指し手生成に先立って調べる。
 
     MovePicker mp(pos, ttData.move, DEPTH_QS, &mainHistory, &lowPlyHistory, &captureHistory,
-                  contHist, &sharedHistory, ss->ply
-#if !STOCKFISH
-                  ,
-                  search_options.generate_all_legal_moves
-#endif
-    );
+                  contHist, &sharedHistory, ss->ply);
 
 	// -----------------------
     // Step 5. Loop through all legal moves until no moves remain
@@ -5065,7 +4830,7 @@ Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Va
     while ((move = mp.next_move()) != Move::none())
     {
 #if STOCKFISH
-        assert(move.is_ok());
+        ASSERT_LV3(move.is_ok());
 #else
 		// MovePickerが返す指し手は合法手である。
         ASSERT_LV3(pos.pseudo_legal_s<true>(move) && pos.legal_promote(move));
@@ -5076,8 +4841,8 @@ Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Va
 
 		//  局面を進める前の枝刈り
 
-        givesCheck = pos.gives_check(move);
-        capture    = pos.capture_stage(move);
+        const bool givesCheck = pos.gives_check(move);
+        const bool capture = pos.capture_stage(move);
 
         moveCount++;
 
@@ -5092,19 +4857,17 @@ Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Va
 			 加算してもalpha値を超えそうにないならこの指し手は枝刈りしてしまう。
 		*/
 
-		if (!is_loss(bestValue))
+#if STOCKFISH
+        if (!is_loss(bestValue))
+#else
+        // TTに1手詰めとして保存された手は、非捕獲・手数・SEEなどで捨てずに確認する。
+        if (!is_loss(bestValue) && !(ttMate && move == ttData.move))
+#endif
         {
             // Futility pruning and moveCount pruning
             // futility枝刈りとmove countに基づく枝刈り
 
-            if (!givesCheck && move.to_sq() != prevSq && !is_loss(futilityBase)
-#if STOCKFISH            
-				// TODO : ここの最適化、optimizerに任せるか？
-                && move.type_of() != PROMOTION
-				// 📝 この最後の条件、入れたほうがいいのか？
-				// 📊 入れない方が良さげ。(V7.74taya-t50 VS V7.74taya-t51)
-#endif                
-				)
+            if (!givesCheck && move.to_sq() != prevSq && !is_loss(futilityBase))
             {
 				// 💡 MoveCountに基づく枝刈り
 				// move.to_sq() != prevSq のときなので、つまりは、直前に動かされた駒を取り返す以外の指し手。
@@ -5120,8 +4883,7 @@ Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Va
 				*/
 
                 Value futilityValue = futilityBase + PieceValue[pos.piece_on(move.to_sq())];
-                                // ⚠　これ、加算した結果、s16に収まらない可能性があるが、
-                                //      計算はs32で行って、そのあと、この値を用いないからセーフ。
+                // 加算はint型のValueで行う。結果はalphaとの比較とbestValueの更新に使う。
 
                 // If static eval + value of piece we are going to capture is
                 // much lower than alpha, we can prune this move.
@@ -5167,7 +4929,7 @@ Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Va
 					 captureの時の歩損は、歩で取る、同角、同角みたいな局面なのでそこにはあまり意味なさげ。
 			*/
 
-            if (!pos.see_ge(move, -73))
+            if (!pos.see_ge(move, -74))
                 continue;
         }
 
@@ -5178,7 +4940,7 @@ Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Va
 
 		// 📝 1手動かして、再帰的にqsearch()を呼ぶ
 
-        do_move(pos, move, st, givesCheck, capture, ss);
+        do_move(pos, move, givesCheck, capture, *ss);
 
 #if STOCKFISH
         value = -qsearch<nodeType>(pos, ss + 1, -beta, -alpha);
@@ -5243,11 +5005,8 @@ Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Va
 
 		📝  王手されていないqsearch()では捕獲手しか生成しない。
 		     有効なTT手は非捕獲手でも先に調べるが、moveCount==0でも詰みとは限らない。
-	
-			 王手されている局面なら、evasion(王手回避手)を生成するから、moveCount==0なら詰みと確定する。
-			 しかし置換表にhitした時にはbestValueの初期値は -VALUE_INFINITEではないので、そう考えると
-			 ここは(Stockfishのコードのように)bestValue == -VALUE_INFINITEとするのではなくmoveCount == 0としたほうが良いように思うのだが…。
-			 →　置換表にhitしたのに枝刈りがなされていない時点で有効手があるわけで詰みではないことは言えるのか…。
+		     王手中は回避手を生成するため、moveCount==0なら詰みとして返す。
+		     王手中のbestValueはTTヒットの有無にかかわらず-VALUE_INFINITEで初期化する。
 			 cf. https://yaneuraou.yaneu.com/2022/04/22/yaneuraous-qsearch-is-buggy/
 
 		🤔
@@ -5264,7 +5023,7 @@ Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Va
         if (ss->inCheck)  // Checkmate!
                           // 詰み。
         {
-            assert(!MoveList<ALL>(pos).size());
+            ASSERT_LV5(!MoveList<ALL>(pos).size());
             return mated_in(ss->ply);  // Plies to mate from the root
                                        // ルートから詰みまでの手数。
         }
@@ -5289,11 +5048,7 @@ Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Va
 #endif
 
     if (!is_decisive(bestValue) && bestValue > beta)
-#if STOCKFISH
-        bestValue = (462 * bestValue + 562 * beta) / 1024;
-#else
-        bestValue = (bestValue + beta) / 2;
-#endif
+        bestValue = (482 * bestValue + 542 * beta) / 1024;
 
     // Step 10. Save gathered info in transposition table. The static evaluation
     // is saved as it was before adjustment by correction history.
@@ -5303,7 +5058,7 @@ Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Va
 	// 📝 詰みではなかったのでこの情報を書き出す。
     //   　qsearch()の結果は信用ならないのでBOUND_EXACTで書き出すことはない。
 
-    ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), pvHit,
+    ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ttData.is_pv,
                    bestValue >= beta ? BOUND_LOWER : BOUND_UPPER, DEPTH_QS, bestMove,
                    unadjustedStaticEval, tt.generation());
 
@@ -5328,9 +5083,9 @@ Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Va
 }
 
 // LMRのreductionの値を計算する。
-int Search::YaneuraOuWorker::reduction(bool i, Depth d, int mn) const {
+int Search::Worker::reduction(bool i, Depth d, int mn) const {
     int reductionScale = reductions[d] * reductions[mn];
-    return reductionScale + !i * reductionScale * 206 / 512 + 1133;
+    return reductionScale + !i * reductionScale * 193 / 512 + 961;
 }
 
 // 📝 やねうら王では、下記のelapsed()は用いない。
@@ -5354,24 +5109,24 @@ TimePoint Search::Worker::elapsed() const {
 // Evaluate the current position of the game tree, from the point of view of
 // the side to move.
 // 手番側から見た、現在の探索木上の局面を評価する。
-Value Search::YaneuraOuWorker::evaluate(const Position& pos) {
+Value Search::Worker::evaluate(const Position& pos) {
 
 #if STOCKFISH
-    return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable,
-                          optimism[pos.side_to_move()]);
+    return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable);
 #else
-
-#if defined(EVAL_SFNN)
-#if defined(ENABLE_NUMA_NETWORK_REPLICATION)
-    return Eval::evaluate(pos, accumulatorStack, numaAccessToken);
+#if defined(EVAL_NNUE) || defined(EVAL_SFNN)
+#if defined(ENABLE_SEARCH_TREE_SAMPLING)
+    const Value sampledValue = Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable);
+    if (activeTreeSampler) activeTreeSampler->sample(pos, sampledValue);
+    return sampledValue;
 #else
+    return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable);
+#endif // defined(ENABLE_SEARCH_TREE_SAMPLING)
+#elif defined(EVAL_KPPT) || defined(EVAL_KPP_KKPT)
     return Eval::evaluate(pos, accumulatorStack);
-#endif
-
 #else
 	return Eval::evaluate(pos);
-#endif
-
+#endif // defined(EVAL_NNUE) || defined(EVAL_SFNN)
 #endif
 }
 
@@ -5417,11 +5172,11 @@ Value value_to_tt(Value v, int ply) { return is_win(v) ? v + ply : is_loss(v) ? 
 // 📓 value_to_tt()の逆関数
 //     ply : root node からの手数。
 
-Value value_from_tt(Value v, int ply
 #if STOCKFISH
-    , int r50c
+Value value_from_tt(Value v, int ply, int r50c) {
+#else
+Value value_from_tt(Value v, int ply) {
 #endif
-) {
 
     if (!is_valid(v))
         return VALUE_NONE;
@@ -5478,29 +5233,35 @@ Value value_from_tt(Value v, int ply
 
 /*
 	統計情報一式を更新する。
-	prevSq           : 直前の指し手の駒の移動先。直前の指し手がMove::none()の時はSQ_NONE
-	quietsSearched   : このnodeで生成したquietな指し手、良い順
-	capturesSearched : このnodeで生成したcaptureの指し手、良い順
+	prevSq           : 直前の通常手の移動先。null moveなどの特殊手ならSQ_NONE。
+	quietsSearched   : このnodeで探索し、bestMoveに選ばれなかったquietな手、探索順
+	capturesSearched : 同じ条件のcaptureの手、探索順
 */
 
-void update_all_stats(const Position&          pos,
-                      Stack*                   ss,
-                      Search::YaneuraOuWorker& workerThread,
-                      Move                     bestMove,
-                      Square                   prevSq,
-                      SearchedList&            quietsSearched,
-                      SearchedList&            capturesSearched,
-                      Depth                    depth,
-                      Move                     ttMove) {
+void update_all_stats(const Position& pos,
+                      Stack*          ss,
+                      Search::Worker& workerThread,
+                      Move            bestMove,
+                      Square          prevSq,
+                      SearchedList&   quietsSearched,
+                      SearchedList&   capturesSearched,
+                      Depth           depth,
+                      Move            ttMove) {
 
 
     CapturePieceToHistory& captureHistory = workerThread.captureHistory;
+#if !STOCKFISH
     Piece                  movedPiece     = pos.moved_piece(bestMove);
+#endif
+    const Bitboard         threats        = pos.threats_by(ALL_PIECES);
+#if !STOCKFISH
     PieceType              capturedPiece;
+#endif
 
     int bonus =
-      std::min(128 * depth - 77, 1529) + 353 * (bestMove == ttMove) + (ss - 1)->statScore / 32;
-    int malus = std::min(882 * depth - 204, 2122);
+      std::min(133 * depth - 85, 1379) + 378 * (bestMove == ttMove)
+      + 38 * (ss - 1)->statScore / 1024;
+    int malus = std::min(968 * depth - 235, 2244);
 
     // Important: don't remove the cast to a 64-bit number else the multiplication
     // can overflow on 32-bit platforms which would change the bench signature
@@ -5515,14 +5276,14 @@ void update_all_stats(const Position&          pos,
 
     if (!pos.capture_stage(bestMove))
     {
-        update_quiet_histories(pos, ss, workerThread, bestMove, bonus * 806 / 1024);
+        update_quiet_histories(pos, ss, workerThread, bestMove, bonus * 903 / 1024);
 
         // Decrease stats for all non-best quiet moves
         // 最善手以外のすべてのquiet手について履歴値を減らす。
-        int actualMalus = malus * 1113 / 1024;
+        int actualMalus = malus * 1168 / 1024;
         for (Move move : quietsSearched)
         {
-            actualMalus = actualMalus * 977 / 1024;
+            actualMalus = actualMalus * 922 / 1024;
             update_quiet_histories(pos, ss, workerThread, move, -actualMalus);
         }
     }
@@ -5531,8 +5292,12 @@ void update_all_stats(const Position&          pos,
         // Increase stats for the best move in case it was a capture move
         // 最善手が捕獲する指し手だった場合、その統計を増加させる
 
+#if STOCKFISH
+        capture_entry(captureHistory, pos, bestMove, threats) << bonus * 1423 / 1024;
+#else
         capturedPiece = type_of(pos.piece_on(bestMove.to_sq()));
-        captureHistory[movedPiece][bestMove.to_sq()][capturedPiece] << bonus * 1286 / 1024;
+        captureHistory[movedPiece][bestMove.to_sq()][bool(threats & bestMove.to_sq())][capturedPiece] << bonus * 1423 / 1024;
+#endif
     }
 
     // Extra penalty for a quiet early move that was not a TT move in
@@ -5542,27 +5307,27 @@ void update_all_stats(const Position&          pos,
     // かつ反証された場合に追加のペナルティを与えます。
 
     // 📝 (ss-1)->ttHit : 一つ前のnodeで置換表にhitしたか
-    // 💡 Move::null()の場合、Stockfishでは65(移動後の升がSQ_NONEであることを保証している。やねうら王もそう変更した。)
+    // null moveやrootの番兵では前のmoveCountが0なので条件を満たさない。
 
-    if (prevSq != SQ_NONE && ((ss - 1)->moveCount == 1 + (ss - 1)->ttHit) && !pos.captured_piece())
-        update_continuation_histories(ss - 1, pos.piece_on(prevSq), prevSq, -malus * 616 / 1024);
+    if ((ss - 1)->moveCount == 1 + (ss - 1)->ttHit && !pos.captured_piece())
+        update_continuation_histories(ss - 1, pos.piece_on(prevSq), prevSq, -malus * 704 / 1024);
 
     // Decrease stats for all non-best capture moves
     // 最善の捕獲する指し手以外のすべての手の統計を減少させます
 
+#if STOCKFISH
+    for (const Move move : capturesSearched)
+        capture_entry(captureHistory, pos, move, threats) << -malus * 1380 / 1024;
+#else
     for (Move move : capturesSearched)
     {
-        /*
-		   🤔 ここ、moved_piece_before() で、捕獲前の駒の価値で考えたほうがいいか？
-
-		       → MovePickerでcaptureHistoryを用いる時に
-			      moved_piece_afterの方で表引きしてるので、それに倣う必要がある。
-		*/
+        // captureHistoryはMovePickerと同じく、moved_piece()が返す成り後の駒で表引きする。
 
         movedPiece    = pos.moved_piece(move);
         capturedPiece = type_of(pos.piece_on(move.to_sq()));
-        captureHistory[movedPiece][move.to_sq()][capturedPiece] << -malus * 1559 / 1024;
+        captureHistory[movedPiece][move.to_sq()][bool(threats & move.to_sq())][capturedPiece] << -malus * 1380 / 1024;
     }
+#endif
 }
 
 
@@ -5581,11 +5346,11 @@ void update_all_stats(const Position&          pos,
 */
 void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus) {
     static constexpr std::array<ConthistBonus, 5> conthist_bonuses = {
-      {{1, 520}, {2, 390}, {3, 145}, {4, 251}, {6, 209}}};
+      {{1, 511}, {2, 345}, {3, 151}, {4, 257}, {6, 203}}};
 
     // Multipliers for positive history consistency
     // 正のcontinuation historyが続くほど更新量を増やす。
-    constexpr int CMHCMultipliers[] = {94, 103, 110, 106, 119, 126};
+    constexpr int CMHCMultipliers[] = {95, 98, 113, 108, 123, 119};
     int positiveCount = 0;
 
     for (const auto [i, weight] : conthist_bonuses)
@@ -5594,7 +5359,7 @@ void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus) {
         // 王手中は1手前・2手前のcontinuation historyだけを更新する。
         if (ss->inCheck && i > 2)
             break;
-        if (((ss - i)->currentMove).is_ok())
+        if ((ss - i)->currentMove.is_ok())
         {
             auto& historyEntry = (*(ss - i)->continuationHistory)[pc][to];
             if (historyEntry > 0)
@@ -5615,19 +5380,19 @@ void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus) {
 // 📝  move      : これが良かった指し手
 
 void update_quiet_histories(
-  const Position& pos, Stack* ss, Search::YaneuraOuWorker& workerThread, Move move, int bonus) {
+  const Position& pos, Stack* ss, Search::Worker& workerThread, Move move, int bonus) {
 
     Color us = pos.side_to_move();
     workerThread.mainHistory[us][move.raw()] << bonus;  // Untuned to prevent duplicate effort
 														// 重複した処理を防ぐためにチューニングされていない
 
     if (ss->ply < LOW_PLY_HISTORY_SIZE)
-        workerThread.lowPlyHistory[ss->ply][move.raw()] << bonus * 761 / 1024;
+        workerThread.lowPlyHistory[ss->ply][move.raw()] << bonus * 734 / 1024;
 
-    update_continuation_histories(ss, pos.moved_piece(move), move.to_sq(), bonus * 955 / 1024);
+    update_continuation_histories(ss, pos.moved_piece(move), move.to_sq(), bonus * 795 / 1024);
 
 	workerThread.sharedHistory.pawn_entry(pos)[pos.moved_piece(move)][move.to_sq()]
-      << bonus * (bonus > -4 ? 850 : 550) / 1024;
+      << bonus * (bonus > -5 ? 1056 : 423) / 1024;
 }
 
 } // namespace
@@ -5692,14 +5457,14 @@ Move Skill::pick_best(const RootMoves& rootMoves, usize multiPV) {
 // and to print debug info.
 // 使用可能な時間を使い切ったかを検出して探索を停止し、デバッグ情報も出力する。
 
-void SearchManager::check_time(Search::YaneuraOuWorker& worker) {
+void SearchManager::check_time(Search::Worker& worker) {
     if (--callsCnt > 0)
         return;
 
     // When using nodes, ensure checking rate is not lower than 0.1% of nodes
     // ノード数を基準にする場合、チェック頻度がノード数の0.1%未満にならないようにする
 
-    callsCnt = worker.limits.nodes ? std::min(512, int(worker.limits.nodes / 1024)) : 512;
+    callsCnt = worker.limits.nodes ? int(std::min(worker.limits.nodes / 1024, u64(512))) : 512;
 
     static TimePoint lastInfoTime = now();
 
@@ -5780,7 +5545,7 @@ void SearchManager::check_time(Search::YaneuraOuWorker& worker) {
 // ただし、詰みが証明された手順とは限らない。
 void syzygy_extend_pv(const OptionsMap&         options,
                       const Search::LimitsType& limits,
-                      Position&                 pos,
+                      Position&                 root,
                       RootMove&                 rootMove,
                       Value&                    v,
                       const usize               multiPV) {
@@ -5803,12 +5568,19 @@ void syzygy_extend_pv(const OptionsMap&         options,
     if (time_abort())
         return;
 
-    std::list<StateInfo> sts;
+    // Walk the PV on a copy that is never undone: the PV may exceed the
+    // MAX_HIST states a Position keeps.
+    // PVはPositionが保持するMAX_HIST手分の状態を超えることがあるため、
+    // 局面のコピー上で進め、undoは行わない。
+    std::unique_ptr<Position> walker = std::make_unique<Position>();
+    Position&                 pos    = *walker;
+    pos.set(root.fen(), root.is_chess960());
+    pos.copy_state_infos(root);
 
     // Step 0, do the rootMove, no correction allowed, as needed for MultiPV in TB
     // Step 0. TB内のMultiPVで必要なため、rootMoveを修正せずに指す。
-    auto& stRoot = sts.emplace_back();
-    pos.do_move(rootMove.pv[0], stRoot);
+
+    pos.do_move(rootMove.pv[0]);
     int ply = 1;
 
     // Step 1, walk the PV to the last position in TB with correct decisive score
@@ -5829,8 +5601,7 @@ void syzygy_extend_pv(const OptionsMap&         options,
 
         ply++;
 
-        auto& st = sts.emplace_back();
-        pos.do_move(pvMove, st);
+        pos.do_move(pvMove);
 
         // Do not allow for repetitions or drawing moves along the PV in TB regime
         // TBで結果が確定しているPV内では、局面の反復や引き分けになる手を許さない。
@@ -5866,9 +5637,8 @@ void syzygy_extend_pv(const OptionsMap&         options,
         RootMoves legalMoves;
         for (const auto& m : MoveList<ALL>(pos))
         {
-            auto&     rm = legalMoves.emplace_back(m);
-            StateInfo tmpSI;
-            pos.do_move(m, tmpSI);
+            auto& rm = legalMoves.emplace_back(m);
+            pos.do_move(m);
             // Give a score of each move to break DTZ ties restricting opponent
             // mobility, but not giving the opponent a capture.
             // DTZが同じ手の優先順位を決めるため、各手を採点する。
@@ -5904,8 +5674,8 @@ void syzygy_extend_pv(const OptionsMap&         options,
 
         Move& pvMove = legalMoves[0].pv[0];
         rootMove.pv.push_back(pvMove);
-        auto& st = sts.emplace_back();
-        pos.do_move(pvMove, st);
+
+        pos.do_move(pvMove);
     }
 
     // Finding a draw in this function is an exceptional case, that cannot happen when rule50 is false or
@@ -5928,11 +5698,6 @@ void syzygy_extend_pv(const OptionsMap&         options,
     if (pos.is_draw(0))
         v = VALUE_DRAW;
 
-    // Undo the PV moves
-    // PVの各指し手を元に戻す。
-    for (usize i = rootMove.pv.size(); i > 0; --i)
-        pos.undo_move(rootMove.pv[i - 1]);
-
     // Inform if we couldn't get a full extension in time
     // 制限時間内にPVを最後まで延長できなかった場合は通知する。
     if (time_abort())
@@ -5943,7 +5708,7 @@ void syzygy_extend_pv(const OptionsMap&         options,
 #endif
 
 
-void SearchManager::output_pv(Search::YaneuraOuWorker&   worker,
+void SearchManager::output_pv(Search::Worker&           worker,
                               const ThreadPool&         threads,
                               const TranspositionTable& tt,
                               Depth                     depth) {
@@ -5951,9 +5716,9 @@ void SearchManager::output_pv(Search::YaneuraOuWorker&   worker,
     const auto nodes     = threads.nodes_searched();
     auto&      rootMoves = worker.rootMoves;
     auto&      pos       = worker.rootPos;
-    usize     multiPV   = std::min(usize(worker.options["MultiPV"]), rootMoves.size());
+    usize      multiPV   = std::min(usize(worker.options["MultiPV"]), rootMoves.size());
 #if STOCKFISH
-    u64 tbHits = threads.tb_hits() + (worker.tbConfig.rootInTB ? rootMoves.size() : 0);
+    u64        tbHits    = threads.tb_hits() + (worker.tbConfig.rootInTB ? rootMoves.size() : 0);
 #endif
 
     for (usize i = 0; i < multiPV; ++i)
@@ -5985,9 +5750,8 @@ void SearchManager::output_pv(Search::YaneuraOuWorker&   worker,
 #if !STOCKFISH
         // A score from the previous iteration must use that iteration's PV too.
         // 前回の反復のスコアを表示するときは、PVもその反復のものを使う。
-        // 最初の反復に入る前にstopされた場合は、前回PVがまだないので現在の合法手を使う。
-        const auto& pvMoves = usePreviousScore && !rootMoves[i].previousPV.empty()
-                                ? rootMoves[i].previousPV : rootMoves[i].pv;
+        // 探索前のpreviousPVにも初手を設定してある。
+        const auto& pvMoves = usePreviousScore ? rootMoves[i].previousPV : rootMoves[i].pv;
 #endif
 
         std::string pv;
@@ -5996,10 +5760,10 @@ void SearchManager::output_pv(Search::YaneuraOuWorker&   worker,
             pv += UCIEngine::move(m, pos.is_chess960()) + " ";
 #else
 		// 🌈 やねうら王では、consideration_modeのときは置換表からPVをかき集める。
-        if (worker.main_manager()->search_options.consideration_mode)
+        if (worker.searchOptions.consideration_mode)
         {
             Move      moves[MAX_PLY + 1];
-            StateInfo si[MAX_PLY];
+
             int       ply = 0;
 
             while (ply < MAX_PLY)
@@ -6035,8 +5799,14 @@ void SearchManager::output_pv(Search::YaneuraOuWorker&   worker,
                     if (m == Move::none())
                         break;
 
-                    // 置換表にはpseudo_legalではない指し手が含まれるのでそれを弾く。
-                    if (!(pos.pseudo_legal_s<true>(m) && pos.legal(m)))
+                    // 宣言勝ちは再確認し、下で終局マーカーを出力してPVを打ち切る。
+                    if (m == Move::win())
+                    {
+                        if (pos.DeclarationWin() != Move::win())
+                            break;
+                    }
+                    // 通常手はpseudo_legalとlegalを確認してから局面を進める。
+                    else if (!(pos.pseudo_legal_s<true>(m) && pos.legal(m)))
                         break;
                 }
                 // leaf node末尾にMove::resign()があることはないが、
@@ -6051,7 +5821,7 @@ void SearchManager::output_pv(Search::YaneuraOuWorker&   worker,
                 moves[ply] = m;
                 pv += USIEngine::move(m) + ' ';
 
-                pos.do_move(m, si[ply]);
+                pos.do_move(m);
                 ++ply;
             }
             while (ply > 0)
@@ -6073,10 +5843,10 @@ void SearchManager::output_pv(Search::YaneuraOuWorker&   worker,
 #endif
         // Scores cannot be both exact and inexact
         // 下界と上界のinexactフラグが同時に立つ状態は認めない。
-        assert(!(rootMoves[i].inexactLower && rootMoves[i].inexactUpper));
+        ASSERT_LV3(!(rootMoves[i].inexactLower && rootMoves[i].inexactUpper));
         auto bound = rootMoves[i].inexactLower ? "lowerbound"
-                     : rootMoves[i].inexactUpper ? "upperbound"
-                                                : "";
+                   : rootMoves[i].inexactUpper ? "upperbound"
+                                               : "";
 
         InfoFull info;
 
@@ -6084,8 +5854,9 @@ void SearchManager::output_pv(Search::YaneuraOuWorker&   worker,
         info.selDepth = rootMoves[i].selDepth;
         info.multiPV  = i + 1;
 #if STOCKFISH
-        info.score = {v, pos};  // 📝 StockfishではValue,Position&からScore型に変換する。
-        info.wdl   = wdl;
+        // StockfishではValueとPositionからScore型に変換する。
+        info.score    = {v, pos};
+        info.wdl      = wdl;
 #else
         info.score = v;
 #endif
@@ -6104,7 +5875,7 @@ void SearchManager::output_pv(Search::YaneuraOuWorker&   worker,
         info.nodes     = nodes;
         info.nps       = nodes * 1000 / time;
 #if STOCKFISH
-        info.tbHits = tbHits;
+        info.tbHits    = tbHits;
 #endif
         info.pv       = pv;
         info.hashfull = tt.hashfull();
@@ -6123,16 +5894,17 @@ void SearchManager::output_pv(Search::YaneuraOuWorker&   worker,
 // GUIに返す予想手をできる限り見つける。
 // 予想手がないと、ponderが有効でも次に考える指し手がなくなるためである。
 
-bool RootMove::extract_ponder_from_tt(const TranspositionTable& tt,
-                                              Position&                 pos
-#if !STOCKFISH
+#if STOCKFISH
+bool RootMove::extract_ponder_from_tt(const TranspositionTable& tt, Position& pos) {
+#else
 // 🌈 やねうら王では、反復深化で見つかったponder候補の手も使う。
-                                              ,Move                      ponder_candidate
+bool RootMove::extract_ponder_from_tt(const TranspositionTable& tt,
+                                    Position&                 pos,
+                                    Move                      ponder_candidate) {
 #endif
-                                              ) {
 
 #if STOCKFISH
-    assert(pv.size() == 1 && pv[0] != Move::none());
+    ASSERT_LV3(pv.size() == 1 && pv[0] != Move::none());
 
 #else
     ASSERT_LV3(pv.size() == 1);
@@ -6143,9 +5915,8 @@ bool RootMove::extract_ponder_from_tt(const TranspositionTable& tt,
     if (!pv[0].is_ok())
         return false;
 #endif
-    StateInfo st;
 
-    pos.do_move(pv[0], st);
+    pos.do_move(pv[0]);
 
 #if STOCKFISH
     if (!pos.is_draw(1))
@@ -6180,35 +5951,5 @@ bool RootMove::extract_ponder_from_tt(const TranspositionTable& tt,
 }
 
 }  // namespace YaneuraOu
-
-#if !STOCKFISH
-using namespace YaneuraOu;
-namespace {
-
-// 自作のエンジンのentry point
-void engine_main() {
-
-	// ここで作ったエンジン
-    auto engine = std::make_unique<YaneuraOuEngine>();
-
-    // USIコマンドの応答部
-    auto usi = std::make_unique<USIEngine>();
-    usi->set_engine(*engine);  // エンジン実装を差し替える。
-    usi->enqueue_startup_commands(CommandLine::g);
-
-#if defined(__EMSCRIPTEN__)
-    // 🌈 wasmではloop()が即座にreturnするので、インスタンスを保持したうえでJS側に制御を返す。
-    //     以後のコマンドはusi_command()経由で実行される。
-    wasm_keep_alive(std::move(engine), std::move(usi));
-#else
-    // USIコマンドの応答のためのループ
-    usi->loop();
-#endif
-}
-
-// このentry pointを登録しておく。
-static EngineFuncRegister r(engine_main, "YaneuraOuEngine", 0);
-}
-#endif
 
 #endif // defined(YANEURAOU_ENGINE)

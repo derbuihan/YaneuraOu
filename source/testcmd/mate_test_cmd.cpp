@@ -10,6 +10,7 @@
 // "test genmate ..."のように"test"コマンドの後続コマンドとして書く。
 
 #include <fstream>
+#include <iterator>
 #include <sstream>
 
 #include "../mate/mate.h"
@@ -18,10 +19,30 @@
 #include "../usi.h"
 #include "../thread.h"
 #include "../search.h"
+#include "../extra/generic_thread.h"
+#include "position_history.h"
 
 using namespace std;
 namespace YaneuraOu {
 namespace {
+
+#if defined(USE_MATE_DFPN)
+	// エンジンが所有するプールを使い、ない場合はテスト用のプールで初期化する。
+	void clear_mate_hash(IEngine& engine, Mate::MateHashTable& hash)
+	{
+		if (auto* pool = engine.get_generic_threads())
+			hash.clear(*pool);
+#if defined(YANEURAOU_ENGINE)
+		else if (auto* pool = engine.get_threads())
+			hash.clear(*pool);
+#endif // defined(YANEURAOU_ENGINE)
+		else {
+			Generic::ThreadPool fallbackPool;
+			fallbackPool.resize(1);
+			hash.clear(fallbackPool);
+		}
+	}
+#endif // defined(USE_MATE_DFPN)
 
 	// ----------------------------------
 	//      "test matebench" command
@@ -31,8 +52,7 @@ namespace {
 	// このbenchには、"test genmate"コマンドで生成した詰み局面を利用すると良い。
 	void mate_bench(IEngine& engine, std::istringstream& is)
 	{
-		auto& options = engine.get_options();
-		auto& threads = engine.get_threads();
+		(void) engine.get_options();
 
 		Position pos;
 
@@ -178,7 +198,7 @@ namespace {
 				cout << " number of times = " << times << " , elapsed = " << elapsed
 					<< " , called per second = " << (double)times * 1000 / (elapsed + 0.00000001)
 					<< " , solved per second = " << (double)solved * 1000 / (elapsed + 0.00000001)
-					<< " , nps = " << nodes_searched * 1000 / elapsed
+					<< " , nps = " << (elapsed ? nodes_searched * 1000 / elapsed : 0)
 					<< " , solved = " << solved << " , accuracy = " << (100.0 * solved / times) << "%" << endl;
 			};
 
@@ -197,8 +217,8 @@ namespace {
 
 				auto sfen = (*problems)[i];
 				sfen2 = sfen;
-				StateInfo si;
-				pos.set(sfen, &si);
+
+				pos.set(sfen);
 				Move move;
 				for (size_t j = 0; j < loop; ++j)
 				{
@@ -241,13 +261,13 @@ namespace {
 
 		if (test_mode & 16)
 		{
-			mate_hash.clear(threads);
+			clear_mate_hash(engine, mate_hash);
 			bench([&]() { auto m = dfpn4.mate_dfpn(pos, nodes_limit); nodes_searched += dfpn4.get_nodes_searched(); return m; }, "mate_dfpn4 : Node32bitWithHash");
 		}
 
 		if (test_mode & 32)
 		{
-			mate_hash.clear(threads);
+			clear_mate_hash(engine, mate_hash);
 			bench([&]() { auto m = dfpn5.mate_dfpn(pos, nodes_limit); nodes_searched += dfpn5.get_nodes_searched(); return m; }, "mate_dfpn5 : Node48bitOrderingWithHash");
 		}
 
@@ -344,10 +364,9 @@ namespace {
 	//      "test matebench2" command
 	// ----------------------------------
 
-	// tanuki-詰将棋ルーチンのbench
-	// そのうち削除するかも。
+	// やねうら王詰将棋エンジンのbench
 
-#if defined (TANUKI_MATE_ENGINE) || defined(YANEURAOU_MATE_ENGINE)
+#if defined(YANEURAOU_MATE_ENGINE)
 	// 詰将棋エンジンテスト用局面集
 	static const char* TestMateEngineSfen[] = {
 		// http://www.ne.jp/asahi/tetsu/toybox/shogi/kifu.htm
@@ -382,16 +401,32 @@ namespace {
 	// MATE ENGINEのテスト。(ENGINEに対して局面図を送信する)
 	void mate_bench2(IEngine& engine, [[maybe_unused]] std::istringstream& is)
 	{
-#if !defined (TANUKI_MATE_ENGINE) && !defined(YANEURAOU_MATE_ENGINE)
-		cout << "Error! : define TANUKI_MATE_ENGINE or YANEURAOU_MATE_ENGINE" << endl;
+#if !defined(YANEURAOU_MATE_ENGINE)
+		cout << "Error! : define YANEURAOU_MATE_ENGINE" << endl;
 #else
 		auto& options = engine.get_options();
-		auto& threads = engine.get_threads();
+		auto* genericThreads = engine.get_generic_threads();
+		if (!genericThreads) {
+			cout << "Error! : mate engine requires a generic thread pool" << endl;
+			return;
+		}
+		// isreadyでソルバーを再生成する前に、実行中の探索を停止する。
+		engine.stop();
+		engine.wait_for_search_finished();
+		const auto savedHistory = engine.position_history_as_usi();
+		Position savedPosition;
+		savedPosition.copy_from(engine.get_position());
 
 		string token;
 
 		// →　デフォルト1024にしておかないと置換表あふれるな。
 		string ttSize = (is >> token) ? token : "1024";
+		size_t positionLimit = std::size(TestMateEngineSfen);
+		int mateTime = 100000;
+		while (is >> token) {
+			if (token == "num") is >> positionLimit;
+			else if (token == "mate_ms") is >> mateTime;
+		}
 
 		//options["USI_Hash"] = ttSize;
 		options.set_option_if_exists("USI_Hash", ttSize);
@@ -399,7 +434,7 @@ namespace {
 		// 探索制限
 		Search::LimitsType limits;
 		limits.nodes = 0;
-		limits.mate = 100000; // 100秒
+		limits.mate = mateTime;
 
 		// 評価関数の読み込み等
 		engine.isready();
@@ -413,29 +448,34 @@ namespace {
 		// ベンチの計測用タイマー
 		ElapsedTimer time;
 
+		size_t positionCount = 0;
 		for (const char* sfen : TestMateEngineSfen) {
-			Position pos;
-			StateListPtr st(new StateList(1));
-			pos.set(sfen, &st->back());
-
+			if (positionCount++ >= positionLimit) break;
 			sync_cout << "\nPosition: " << sfen << sync_endl;
 
 			// 探索時にnpsが表示されるが、それはこのglobalなTimerに基づくので探索ごとにリセットを行なうようにする。
 			time.reset();
 
-			StateListPtr states(new std::deque<StateInfo>(1));
 
             limits.startTime = now();
-			threads.start_thinking(options, pos, st, limits);
-			threads.wait_for_search_finished(); // 探索の終了を待つ。
+			auto error = engine.set_position(sfen, {});
+			if (error) {
+				sync_cout << "info string Invalid mate benchmark position: " << error->what() << sync_endl;
+				continue;
+			}
+			engine.go(limits);
+			engine.wait_for_search_finished();
 
 			// TODO : あとで
 			//   Position::do_move()でノード数をインクリメントしなくなったので
 			//   この方法で取得できない。
 
-			nodes += threads.nodes_searched();
-			nodes_main += threads.nodes_searched();
+			const auto searched = genericThreads->nodes_searched();
+			nodes += searched;
+			nodes_main += searched;
 		}
+		Test::restore_position_history(engine, savedHistory);
+		engine.get_position().copy_from(savedPosition);
 
 		auto elapsed = time.elapsed() + 1; // 0除算の回避のため
 
@@ -451,7 +491,7 @@ namespace {
 
 		cout << sync_endl;
 
-#endif // !defined (TANUKI_MATE_ENGINE) && !defined(YANEURAOU_MATE_ENGINE)
+#endif // !defined(YANEURAOU_MATE_ENGINE)
 	}
 
 } // namespace

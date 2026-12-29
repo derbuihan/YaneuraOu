@@ -145,8 +145,8 @@ namespace Eval::dlshogi {
 
 	// 特徴量などに使う型。
 	//
-	// 16bitが使えるのは、cuDNNのときだけだが、cuDNNの利用はdlshogiでは廃止する予定らしいので、
-	// ここでは32bit floatとして扱う。
+	// TRT_NN_FP16を定義したときはDTypeを__half、それ以外はfloatとする。
+	// これはデータ型の選択であり、TensorRT内部でFP16演算を許可する設定とは別。
 #if defined(TRT_NN_FP16)
 	typedef uint8_t PType;
 	typedef __half DType;
@@ -211,7 +211,7 @@ namespace Eval::dlshogi {
 
 	// 価値(勝率)を評価値[cp]に変換。
 	// USIではcp(centi-pawn)でやりとりするので、そのための変換に必要。
-	// 	 eval_coef : 勝率を評価値に変換する時の定数。default = 756
+	// 	 eval_coef : 対数オッズに掛ける係数。呼び出し側で指定し、Eval_Coefの既定値は285。
 	//
 	// 返し値 :
 	//   +29900は、評価値の最大値

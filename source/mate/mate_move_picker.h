@@ -6,7 +6,7 @@
 #if defined(USE_MATE_SOLVER) || defined(USE_MATE_DFPN)
 
 #include "../position.h"
-#include "../evaluate.h" // CapturePieceValue
+#include "../evaluate.h" // Eval::PieceValue, Eval::material()
 #include "../movegen.h"
 
 namespace YaneuraOu {
@@ -60,7 +60,7 @@ namespace Mate {
 
 				// 先手から見た駒割
 #if defined(USE_MATERIAL_VALUE)
-                int value = pos.state()->materialValue;
+                int value = pos.material_value();
 #else
                 // 駒割りを保持しない構成では、オーダリングが必要なときだけ計算する。
                 int value = Eval::material(pos);
@@ -127,7 +127,7 @@ namespace Mate {
 					// v : この指し手を指したあとの先手から見た駒割
 					int v = value + (cap == NO_PIECE ? 0 : - Eval::PieceValue[cap]*2);
 
-					auto pc = pos.moved_piece_after(move);
+					auto pc = pos.moved_piece(move);
 
 					// 成れるなら、成る価値を加算
 					if (move.is_promote())
@@ -153,8 +153,8 @@ namespace Mate {
 						lastTo = to;
 
 						// 味方の利きの数、敵の利きの数
-						our_effect   = pos.attackers_to( us, to).pop_count();
-						their_effect = pos.attackers_to(~us, to).pop_count();
+						our_effect   = pos.attackers_to( us, to).popcount();
+						their_effect = pos.attackers_to(~us, to).popcount();
 					}
 
 					if (  ( drop && our_effect     < their_effect)

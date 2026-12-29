@@ -24,10 +24,6 @@
       <Configuration>Debug-Material</Configuration>
       <Platform>x64</Platform>
     </ProjectConfiguration>
-    <ProjectConfiguration Include="Debug-tanuki-mate|x64">
-      <Configuration>Debug-tanuki-mate</Configuration>
-      <Platform>x64</Platform>
-    </ProjectConfiguration>
     <ProjectConfiguration Include="Debug-NNUE|x64">
       <Configuration>Debug-NNUE</Configuration>
       <Platform>x64</Platform>
@@ -72,10 +68,6 @@
       <Configuration>Release-NNUE</Configuration>
       <Platform>x64</Platform>
     </ProjectConfiguration>
-    <ProjectConfiguration Include="Release-tanuki-mate|x64">
-      <Configuration>Release-tanuki-mate</Configuration>
-      <Platform>x64</Platform>
-    </ProjectConfiguration>
     <ProjectConfiguration Include="Release-user-sse42|x64">
       <Configuration>Release-user-sse42</Configuration>
       <Platform>x64</Platform>
@@ -100,12 +92,6 @@
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug-tanuki-mate|x64'" Label="Configuration">
-    <ConfigurationType>Application</ConfigurationType>
-    <UseDebugLibraries>true</UseDebugLibraries>
-    <PlatformToolset>v143</PlatformToolset>
-    <CharacterSet>Unicode</CharacterSet>
-  </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug-YaneuraOu-mate|x64'" Label="Configuration">
     <ConfigurationType>Application</ConfigurationType>
     <UseDebugLibraries>true</UseDebugLibraries>
@@ -146,13 +132,6 @@
     <WholeProgramOptimization>true</WholeProgramOptimization>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release-NNUE-sse42|x64'" Label="Configuration">
-    <ConfigurationType>Application</ConfigurationType>
-    <UseDebugLibraries>false</UseDebugLibraries>
-    <PlatformToolset>v143</PlatformToolset>
-    <CharacterSet>Unicode</CharacterSet>
-    <WholeProgramOptimization>true</WholeProgramOptimization>
-  </PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release-tanuki-mate|x64'" Label="Configuration">
     <ConfigurationType>Application</ConfigurationType>
     <UseDebugLibraries>false</UseDebugLibraries>
     <PlatformToolset>v143</PlatformToolset>
@@ -217,13 +196,6 @@
   </ImportGroup>
   <ImportGroup Label="Shared">
   </ImportGroup>
-  <ImportGroup Condition="'$(Configuration)|$(Platform)'=='Debug-tanuki-mate|x64'" Label="PropertySheets">
-    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
-    <Import Project="props\YaneuraOu-common.props" />
-    <Import Project="props\YaneuraOuSolution-debug-x64.props" />
-    <Import Project="props\YaneuraOuEdition-tanuki-mate.props" />
-    <Import Project="props\YaneuraOuCpu-x64-avx2.props" />
-  </ImportGroup>
   <ImportGroup Condition="'$(Configuration)|$(Platform)'=='Debug-YaneuraOu-mate|x64'" Label="PropertySheets">
     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
     <Import Project="props\YaneuraOu-common.props" />
@@ -272,13 +244,6 @@
     <Import Project="props\YaneuraOuSolution-release-x64.props" />
     <Import Project="props\YaneuraOuCpu-x64-sse42.props" />
     <Import Project="props\YaneuraOuEdition-NNUE.props" />
-  </ImportGroup>
-  <ImportGroup Condition="'$(Configuration)|$(Platform)'=='Release-tanuki-mate|x64'" Label="PropertySheets">
-    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
-    <Import Project="props\YaneuraOu-common.props" />
-    <Import Project="props\YaneuraOuSolution-release-x64.props" />
-    <Import Project="props\YaneuraOuEdition-tanuki-mate.props" />
-    <Import Project="props\YaneuraOuCpu-x64-avx2.props" />
   </ImportGroup>
   <ImportGroup Condition="'$(Configuration)|$(Platform)'=='Release-YaneuraOu-mate|x64'" Label="PropertySheets">
     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
@@ -354,14 +319,6 @@
     <Import Project="props\YaneuraOuEdition-Deep-TensorRT.props" />
   </ImportGroup>
   <PropertyGroup Label="UserMacros" />
-  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug-tanuki-mate|x64'">
-    <ClCompile>
-      <LanguageStandard>stdcpp17</LanguageStandard>
-    </ClCompile>
-    <Link>
-      <AdditionalDependencies>kernel32.lib;user32.lib;gdi32.lib;winspool.lib;comdlg32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;odbc32.lib;odbccp32.lib;%(AdditionalDependencies)</AdditionalDependencies>
-    </Link>
-  </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug-YaneuraOu-mate|x64'">
     <ClCompile>
       <LanguageStandard>stdcpp17</LanguageStandard>
@@ -421,14 +378,6 @@
       <AdditionalDependencies>kernel32.lib;user32.lib;gdi32.lib;winspool.lib;comdlg32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;odbc32.lib;odbccp32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
-  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release-tanuki-mate|x64'">
-    <ClCompile>
-      <LanguageStandard>stdcpp17</LanguageStandard>
-    </ClCompile>
-    <Link>
-      <AdditionalDependencies>kernel32.lib;user32.lib;gdi32.lib;winspool.lib;comdlg32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;odbc32.lib;odbccp32.lib;%(AdditionalDependencies)</AdditionalDependencies>
-    </Link>
-  </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release-YaneuraOu-mate|x64'">
     <ClCompile>
       <LanguageStandard>stdcpp17</LanguageStandard>
@@ -479,12 +428,13 @@
   </ItemDefinitionGroup>
   <ItemDefinitionGroup>
     <ClCompile>
-      <AdditionalOptions>/source-charset:utf-8 /execution-charset:utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/source-charset:utf-8 /execution-charset:utf-8 /Zc:externConstexpr %(AdditionalOptions)</AdditionalOptions>
       <RuntimeLibrary Condition="'$(Configuration)|$(Platform)'=='Debug-Deep-TensorRT|x64'">MultiThreadedDebug</RuntimeLibrary>
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="benchmark.h" />
+    <ClInclude Include="attacks.h" />
     <ClInclude Include="bitboard.h" />
     <ClInclude Include="book\apery_book.h" />
     <ClInclude Include="book\book.h" />
@@ -494,67 +444,64 @@
     <ClInclude Include="engine\dlshogi-engine\dlshogi_searcher.h" />
     <ClInclude Include="engine\dlshogi-engine\dlshogi_types.h" />
     <ClInclude Include="engine\dlshogi-engine\FukauraOuEngine.h" />
+    <ClInclude Include="engine\dlshogi-engine\FukauraOuWorker.h" />
     <ClInclude Include="engine\dlshogi-engine\misc\fastmath.h" />
     <ClInclude Include="engine\dlshogi-engine\Node.h" />
     <ClInclude Include="engine\dlshogi-engine\PolicyValueCache.h" />
     <ClInclude Include="engine\dlshogi-engine\PrintInfo.h" />
     <ClInclude Include="engine\dlshogi-engine\PvMateSearch.h" />
+    <ClInclude Include="engine\dlshogi-engine\SearchLimits.h" />
     <ClInclude Include="engine\dlshogi-engine\SearchOptions.h" />
     <ClInclude Include="engine\dlshogi-engine\UctSearch.h" />
     <ClInclude Include="engine\yaneuraou-engine\yaneuraou-search.h" />
+    <ClInclude Include="engine\yaneuraou-engine\yaneuraou-engine.h" />
+    <ClInclude Include="engine\yaneuraou-engine\search_tuning.h" />
     <ClInclude Include="evaluate.h" />
     <ClInclude Include="eval\deep\nn_types.h" />
     <ClInclude Include="eval\deep\nn.h" />
     <ClInclude Include="eval\deep\nn_onnx_runtime.h" />
     <ClInclude Include="eval\deep\nn_tensorrt.h" />
-    <ClInclude Include="eval\evaluate_io.h" />
-    <ClInclude Include="eval\evaluate_common.h" />
-    <ClInclude Include="eval\evalsum.h" />
-    <ClInclude Include="eval\evaluate_mir_inv_tools.h" />
     <ClInclude Include="eval\kppt\evaluate_kppt.h" />
     <ClInclude Include="eval\kpp_kkpt\evaluate_kpp_kkpt.h" />
-    <ClInclude Include="eval\nnue\architectures\halfkpe9_256x2-32-32.h" />
-    <ClInclude Include="eval\nnue\architectures\halfkp_1024x2-8-32.h" />
-    <ClInclude Include="eval\nnue\architectures\halfkp_1024x2-8-64.h" />
-    <ClInclude Include="eval\nnue\architectures\halfkp_256x2-32-32.h" />
-    <ClInclude Include="eval\nnue\architectures\halfkp_512x2-16-32.h" />
-    <ClInclude Include="eval\nnue\architectures\halfkpvm_256x2-32-32.h" />
-    <ClInclude Include="eval\nnue\architectures\kp_256x2-32-32.h" />
-    <ClInclude Include="eval\nnue\architectures\sfnn-1536.h" />
-    <ClInclude Include="eval\nnue\evaluate_nnue.h" />
-    <ClInclude Include="eval\nnue\features\features_common.h" />
-    <ClInclude Include="eval\nnue\features\feature_set.h" />
-    <ClInclude Include="eval\nnue\features\half_ka1.h" />
-    <ClInclude Include="eval\nnue\features\half_ka2.h" />
-    <ClInclude Include="eval\nnue\features\half_ka_hm1.h" />
-    <ClInclude Include="eval\nnue\features\half_ka_hm2.h" />
-    <ClInclude Include="eval\nnue\features\half_kp.h" />
-    <ClInclude Include="eval\nnue\features\half_kpe9.h" />
-    <ClInclude Include="eval\nnue\features\half_kp_vm.h" />
-    <ClInclude Include="eval\nnue\features\half_relative_kp.h" />
-    <ClInclude Include="eval\nnue\features\index_list.h" />
-    <ClInclude Include="eval\nnue\features\k.h" />
-    <ClInclude Include="eval\nnue\features\p.h" />
-    <ClInclude Include="eval\nnue\features\pe9.h" />
-    <ClInclude Include="eval\nnue\layers\affine_transform.h" />
-    <ClInclude Include="eval\nnue\layers\affine_transform_explicit.h" />
-    <ClInclude Include="eval\nnue\layers\affine_transform_sparse_input.h" />
-    <ClInclude Include="eval\nnue\layers\affine_transform_sparse_input_explicit.h" />
-    <ClInclude Include="eval\nnue\layers\clipped_relu.h" />
-    <ClInclude Include="eval\nnue\layers\clipped_relu_explicit.h" />
-    <ClInclude Include="eval\nnue\layers\input_slice.h" />
-    <ClInclude Include="eval\nnue\layers\simd.h" />
-    <ClInclude Include="eval\nnue\layers\sum.h" />
-    <ClInclude Include="eval\nnue\nnue_accumulator.h" />
-    <ClInclude Include="eval\nnue\nnue_architecture.h" />
-    <ClInclude Include="eval\nnue\nnue_common.h" />
-    <ClInclude Include="eval\nnue\nnue_feature_transformer.h" />
-    <ClInclude Include="eval\nnue\nnue_test_command.h" />
+    <ClInclude Include="nnue\architectures\halfkpe9_256x2-32-32.h" />
+    <ClInclude Include="nnue\architectures\halfkp_256x2-32-32.h" />
+    <ClInclude Include="nnue\architectures\halfkpvm_256x2-32-32.h" />
+    <ClInclude Include="nnue\architectures\kp_256x2-32-32.h" />
+    <ClInclude Include="nnue\network.h" />
+    <ClInclude Include="nnue\nnue_accumulator.h" />
+    <ClInclude Include="nnue\features\features_common.h" />
+    <ClInclude Include="nnue\features\king_piece_helpers.h" />
+    <ClInclude Include="nnue\features\feature_set.h" />
+    <ClInclude Include="nnue\features\half_ka1.h" />
+    <ClInclude Include="nnue\features\half_ka2.h" />
+    <ClInclude Include="nnue\features\half_ka_hm1.h" />
+    <ClInclude Include="nnue\features\half_ka_hm2.h" />
+    <ClInclude Include="nnue\features\half_kp.h" />
+    <ClInclude Include="nnue\features\half_kpe9.h" />
+    <ClInclude Include="nnue\features\half_kp_vm.h" />
+    <ClInclude Include="nnue\features\half_relative_kp.h" />
+    <ClInclude Include="nnue\features\index_list.h" />
+    <ClInclude Include="nnue\features\k.h" />
+    <ClInclude Include="nnue\features\p.h" />
+    <ClInclude Include="nnue\features\pe9.h" />
+    <ClInclude Include="nnue\layers\affine_transform.h" />
+    <ClInclude Include="nnue\layers\affine_transform_sparse_input.h" />
+    <ClInclude Include="nnue\layers\clipped_relu.h" />
+    <ClInclude Include="nnue\layers\input_slice.h" />
+    <ClInclude Include="nnue\simd.h" />
+    <ClInclude Include="nnue\nnue_architecture.h" />
+    <ClInclude Include="nnue\nnz_helper.h" />
+    <ClInclude Include="nnue\nnue_common.h" />
+    <ClInclude Include="nnue\nnue_feature_transformer.h" />
+    <ClInclude Include="nnue\nnue_test_command.h" />
     <ClInclude Include="extra\all.h" />
     <ClInclude Include="extra\bitop.h" />
+    <ClInclude Include="extra\generic_worker.h" />
+    <ClInclude Include="extra\generic_thread.h" />
     <ClInclude Include="extra\tools.h" />
     <ClInclude Include="extra\system_io.h" />
     <ClInclude Include="extra\parser.h" />
+    <ClInclude Include="extra\sfen_packer.h" />
     <ClInclude Include="extra\key128.h" />
     <ClInclude Include="extra\long_effect.h" />
     <ClInclude Include="extra\macros.h" />
@@ -584,6 +531,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="benchmark.cpp" />
+    <ClCompile Include="attacks.cpp" />
     <ClCompile Include="bitboard.cpp" />
     <ClCompile Include="book\apery_book.cpp" />
     <ClCompile Include="book\book.cpp" />
@@ -593,40 +541,40 @@
     <ClCompile Include="engine.cpp" />
     <ClCompile Include="engine\dlshogi-engine\dlshogi_searcher.cpp" />
     <ClCompile Include="engine\dlshogi-engine\FukauraOuEngine.cpp" />
+    <ClCompile Include="engine\dlshogi-engine\FukauraOuWorker.cpp" />
     <ClCompile Include="engine\dlshogi-engine\Node.cpp" />
     <ClCompile Include="engine\dlshogi-engine\PrintInfo.cpp" />
     <ClCompile Include="engine\dlshogi-engine\PvMateSearch.cpp" />
     <ClCompile Include="engine\dlshogi-engine\SearchOptions.cpp" />
     <ClCompile Include="engine\dlshogi-engine\UctSearch.cpp" />
-    <ClCompile Include="engine\tanuki-mate-engine\tanuki-mate-search.cpp" />
     <ClCompile Include="engine\user-engine\user-search.cpp" />
     <ClCompile Include="engine\yaneuraou-engine\yaneuraou-search.cpp" />
+    <ClCompile Include="engine\yaneuraou-engine\yaneuraou-engine.cpp" />
+    <ClCompile Include="engine\yaneuraou-engine\qsearch_psv.cpp" />
     <ClCompile Include="engine\yaneuraou-mate-engine\yaneuraou-mate-search.cpp" />
     <ClCompile Include="eval\deep\nn_types.cpp" />
     <ClCompile Include="eval\deep\nn.cpp" />
     <ClCompile Include="eval\deep\nn_onnx_runtime.cpp" />
     <ClCompile Include="eval\deep\nn_tensorrt.cpp" />
-    <ClCompile Include="eval\evaluate_bona_piece.cpp" />
-    <ClCompile Include="eval\evaluate_io.cpp" />
-    <ClCompile Include="eval\evaluate.cpp" />
-    <ClCompile Include="eval\evaluate_mir_inv_tools.cpp" />
+    <ClCompile Include="evaluate.cpp" />
     <ClCompile Include="eval\kppt\evaluate_kppt.cpp" />
     <ClCompile Include="eval\kpp_kkpt\evaluate_kpp_kkpt.cpp" />
     <ClCompile Include="eval\material\evaluate_material.cpp" />
-    <ClCompile Include="eval\nnue\evaluate_nnue.cpp" />
-    <ClCompile Include="eval\nnue\features\half_ka1.cpp" />
-    <ClCompile Include="eval\nnue\features\half_ka2.cpp" />
-    <ClCompile Include="eval\nnue\features\half_ka_hm1.cpp" />
-    <ClCompile Include="eval\nnue\features\half_ka_hm2.cpp" />
-    <ClCompile Include="eval\nnue\features\half_kp.cpp" />
-    <ClCompile Include="eval\nnue\features\half_kpe9.cpp" />
-    <ClCompile Include="eval\nnue\features\half_kp_vm.cpp" />
-    <ClCompile Include="eval\nnue\features\half_relative_kp.cpp" />
-    <ClCompile Include="eval\nnue\features\k.cpp" />
-    <ClCompile Include="eval\nnue\features\p.cpp" />
-    <ClCompile Include="eval\nnue\features\pe9.cpp" />
-    <ClCompile Include="eval\nnue\nnue_test_command.cpp" />
+    <ClCompile Include="nnue\network.cpp" />
+    <ClCompile Include="nnue\features\half_ka1.cpp" />
+    <ClCompile Include="nnue\features\half_ka2.cpp" />
+    <ClCompile Include="nnue\features\half_ka_hm1.cpp" />
+    <ClCompile Include="nnue\features\half_ka_hm2.cpp" />
+    <ClCompile Include="nnue\features\half_kp.cpp" />
+    <ClCompile Include="nnue\features\half_kpe9.cpp" />
+    <ClCompile Include="nnue\features\half_kp_vm.cpp" />
+    <ClCompile Include="nnue\features\half_relative_kp.cpp" />
+    <ClCompile Include="nnue\features\k.cpp" />
+    <ClCompile Include="nnue\features\p.cpp" />
+    <ClCompile Include="nnue\features\pe9.cpp" />
+    <ClCompile Include="nnue\nnue_test_command.cpp" />
     <ClCompile Include="extra\bitop.cpp" />
+    <ClCompile Include="extra\generic_thread.cpp" />
     <ClCompile Include="extra\tools.cpp" />
     <ClCompile Include="extra\system_io.cpp" />
     <ClCompile Include="extra\parser.cpp" />
@@ -634,6 +582,7 @@
     <ClCompile Include="extra\sfen_packer.cpp" />
     <ClCompile Include="main.cpp" />
     <ClCompile Include="mate\mate.cpp" />
+    <ClCompile Include="mate\gps_dfpn\osl_arena_map.cpp" />
     <ClCompile Include="mate\mate1ply_without_effect.cpp" />
     <ClCompile Include="mate\mate1ply_with_effect.cpp" />
     <ClCompile Include="mate\mate_dfpn.hpp" />
@@ -643,10 +592,10 @@
     <ClCompile Include="movegen.cpp" />
     <ClCompile Include="movepick.cpp" />
     <ClCompile Include="score.cpp" />
-    <ClCompile Include="search.cpp" />
     <ClCompile Include="testcmd\mate_test_cmd.cpp" />
     <ClCompile Include="testcmd\normal_test_cmd.cpp" />
     <ClCompile Include="testcmd\unit_test.cpp" />
+    <ClCompile Include="testcmd\position_test.cpp" />
     <ClCompile Include="timeman.cpp" />
     <ClCompile Include="tune.cpp" />
     <ClCompile Include="types.cpp" />

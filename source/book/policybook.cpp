@@ -14,20 +14,26 @@
 #include "../book/book.h"
 #include "../eval/deep/nn.h"
 
+namespace YaneuraOu {
+
 // freqの和がUINT16_MAXに収まるようにする。
 u16 MoveFreq32Record::overflow_check()
 {
-	u32 total = 0;
-	for (auto& mf : move_freq32)
+	// 複数のu32の頻度を合計するので、加算時のあふれを避けるためu64を使う。
+	u64 total = 0;
+	for (const auto& mf : move_freq32)
 		total += mf.freq;
 
-	// totalがUINT16_MAXに収まるようにだけしておく。(u16に格納したいため)
-	// ⇨ totalがUINT16_MAX未満なので、freqsのそれぞれの要素がUINT16_MAX未満であることは保証される。
+	// 従来どおり、合計をUINT16_MAX未満にする。
 	while (total >= UINT16_MAX)
 	{
-		total /= 2;
-		for (auto& mf : move_freq32 )
+		total = 0;
+		for (auto& mf : move_freq32)
+		{
 			mf.freq /= 2;
+			// 個々の頻度の端数切り捨てを反映し、縮小後の実際の合計を求める。
+			total += mf.freq;
+		}
 	}
 	return u16(total);
 }
@@ -61,7 +67,7 @@ Tools::Result PolicyBook::read_book_db(std::string path)
 		u64 counter = 0;
 		std::string sfen, moves_str;
 		Position pos;
-		StateInfo si;
+
 		reader.ReadLine(sfen);
 		if (sfen != POLICY_BOOK_HEADER)
 		{
@@ -72,7 +78,7 @@ Tools::Result PolicyBook::read_book_db(std::string path)
 		{
 			if (reader.ReadLine(sfen).is_not_ok())
 				break;
-			pos.set(sfen, &si, Threads.main());
+			pos.set(sfen);
 
 			reader.ReadLine(moves_str);
 			auto moves = StringExtension::split(moves_str);
@@ -108,11 +114,12 @@ Tools::Result PolicyBook::read_book_db(std::string path)
 					if (j >= POLICY_BOOK_NUM)
 						continue;
 
-					Move16 move16 = USI::to_move16(movestr);
+					Move16 move16 = USIEngine::to_move16(movestr);
+					Move move = pos.to_move(move16);
 
-					// 不成の指し手があるなら、それを無視する。
+					// 変換できなかった指し手と、不成の指し手を無視する。
 					// (これを計算に入れてしまうと、Policyの合計が100%にならなくなる)
-					if (!pos.pseudo_legal_s<false>(pos.to_move(move16)))
+					if (!move.is_ok() || !pos.pseudo_legal_s<false>(move))
 						continue;
 
 					mf32r.move_freq32[j].move16 = move16;
@@ -127,7 +134,7 @@ Tools::Result PolicyBook::read_book_db(std::string path)
 
 			PolicyBookEntry pbe;
 
-			pbe.key = pos.hash_key();
+			pbe.key = pos.key();
 			pbe.from_move_freq32rec(mf32r);
 
 			book_body.push_back(pbe);
@@ -146,8 +153,8 @@ Tools::Result PolicyBook::read_book_db(std::string path)
 
 		/*
 		// テストコード
-		pos.set_hirate(&si);
-		auto key = pos.hash_key();
+		pos.set_hirate();
+		auto key = pos.key();
 		auto ptr = probe_policy_book(key);
 		if (ptr != nullptr)
 			for(int i=0; i < POLICY_BOOK_NUM; ++i)
@@ -387,16 +394,16 @@ PolicyBookEntry* PolicyBook::probe_policy_book(HASH_KEY key)
 void PolicyBook::append_sfen_to_db_bin(const std::string& sfen)
 {
 	Position pos;
-	StateList si;
+
 	std::vector<PolicyBookEntry> entries;
 
-	BookTools::feed_position_string(pos, sfen, si, [&](Position& p, Move m) {
+	BookTools::feed_position_string(pos, sfen, [&](Position& p, Move m) {
 		// 最後の局面は、m==Move::none()が入ってくる。
 		// また、不成の指し手は無視しないと対局時のPolicyの確率の合計が100%にならなくなる。
 		if (m == Move::none() || !pos.pseudo_legal_s<false>(m))
 			return;
 		PolicyBookEntry entry;
-		entry.key = p.hash_key();
+		entry.key = p.key();
 		entry.move_freq[0] = MoveFreq(m.to_move16(), 1);
 		entries.push_back(entry);
 		});
@@ -408,43 +415,6 @@ void PolicyBook::append_sfen_to_db_bin(const std::string& sfen)
 	sync_cout << "info string append " << POLICY_BOOK_LEARN_DB_BIN_NAME << ". status = " << result.to_string() << sync_endl;
 }
 
-#if 0
-// PolicyBookのmergeが正常にできているかをテストするコード。
-void merge_test()
-{
-	PolicyBook book1;
-	book1.read_book_db_bin("C:/Users/yaneen/largefile/YaneuraOuBookWork/policy_book_2020-2024.20241204.db.bin");
-
-	Position pos;
-	StateInfo si;
-	pos.set_hirate(&si);
-	auto key = pos.hash_key();
-
-	{
-		auto ptr = book1.probe_policy_book(key);
-		if (ptr != nullptr)
-			for (int i = 0; i < POLICY_BOOK_NUM; ++i)
-			{
-				auto& mr = ptr->move_freq[i];
-				sync_cout << "move = " << mr.move16 << " , ratio = " << mr.freq << sync_endl;
-			}
-	}
-
-	PolicyBook book2;
-	book2.read_book_db_bin("C:/Users/yaneen/largefile/YaneuraOuBookWork/policy_book_2020-2024.20241204.db.bin");
-	book1.merge_book(book2);
-
-	{
-		auto ptr = book1.probe_policy_book(key);
-		if (ptr != nullptr)
-			for (int i = 0; i < POLICY_BOOK_NUM; ++i)
-			{
-				auto& mr = ptr->move_freq[i];
-				sync_cout << "move = " << mr.move16 << " , ratio = " << mr.freq << sync_endl;
-			}
-	}
-
-}
-#endif
+} // namespace YaneuraOu
 
 #endif // defined(USE_POLICY_BOOK)

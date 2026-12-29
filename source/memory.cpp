@@ -1,7 +1,14 @@
 ﻿#include "memory.h"
+#include "misc.h"
 
 #include <cstdlib>
 #include <iostream>  // std::cerr
+
+#if !STOCKFISH
+#if defined(_WIN32)
+#include <atomic>
+#endif
+#endif
 
 #if __has_include("features.h")
     #include <features.h>
@@ -43,6 +50,8 @@
 // first to define the corresponding function pointers.
 // 古いWindowsで不足するAPIを実行時に読み込めるようにする。
 // 対応する関数ポインターの型はmemory.hで定義する。
+// 注: 上流のコメントはプロセッサーグループに言及しているが、memory.hで動的に
+// 読み込むのはLarge Pagesに必要なトークン権限関連のAPIである。
 
 #endif
 
@@ -105,8 +114,8 @@ static void* aligned_large_pages_alloc_windows([[maybe_unused]] usize allocSize)
 
 #if !STOCKFISH
 // 🌈 やねうら王独自
-// 初回のlarge pageのallocationに対してメッセージを出力するためのフラグ。
-bool first_large_pages_allocation = true;
+// Large Pagesの確保に初めて成功したとき、メッセージを出力するためのフラグ。
+static std::atomic<bool> first_large_pages_allocation{true};
 #endif
 
 void* aligned_large_pages_alloc_with_hint(usize allocSize, bool) {
@@ -115,6 +124,7 @@ void* aligned_large_pages_alloc_with_hint(usize allocSize, bool) {
 	//     引数でalignを指定できる必要はない。(それを超えた大きなalignを行いたいケースがない)
 
     // Try to allocate large pages
+    // Large Pagesでの確保を試みる。
     void* mem = aligned_large_pages_alloc_windows(allocSize);
 
     // Fall back to regular, page-aligned, allocation if necessary
@@ -131,11 +141,10 @@ void* aligned_large_pages_alloc_with_hint(usize allocSize, bool) {
 		// 🌈 やねうら王独自
 		// large pageのallocationに成功したのでメッセージを出力。
 		
-		if (first_large_pages_allocation)
+		if (first_large_pages_allocation.exchange(false, std::memory_order_relaxed))
 		{
 			// Large Pagesを確保した旨を出力。
 			sync_cout << "info string Large Pages are used." << sync_endl;
-			first_large_pages_allocation = false;
 		}
 	}
 #endif

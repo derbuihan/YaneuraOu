@@ -21,7 +21,7 @@
 // ただし、この値を数値として使用することがあるので数値化できる文字列にしておく必要がある。
 #if !defined(ENGINE_VERSION)
 
-#define ENGINE_VERSION "9.96git"
+#define ENGINE_VERSION "10.00beta"
 
 #endif
 // USE_LAZY_EVALUATE: 未指定なら無効、-Dのみなら1（従来動作）。
@@ -46,7 +46,6 @@
 //#define YANEURAOU_ENGINE_KPPT            // やねうら王 通常探索部 KPPT評価関数
 //#define YANEURAOU_ENGINE_KPP_KKPT        // やねうら王 通常探索部 KPP_KKPT評価関数
 //#define YANEURAOU_ENGINE_MATERIAL        // やねうら王 通常探索部 駒得評価関数
-//#define TANUKI_MATE_ENGINE               // tanuki- 詰め将棋solver  (2017/05/06～)
 //#define YANEURAOU_MATE_ENGINE            // やねうら王 詰将棋solver (2020/12/29～)
 //#define USER_ENGINE                      // ユーザーの思考エンジン
 
@@ -56,14 +55,16 @@
 // --------------------
 
 
-// USE_AVX512VNNI : AVX-512かつ、VNNI命令対応(Cascade Lake以降)でサポートされた命令を使うか。
+// USE_AVX512VNNI : TARGET_CPUの表示とUSE_AVX512の有効化に使う。
+//                  VNNI命令を使うには別途USE_VNNIとコンパイラーの対応設定が必要。
 // USE_AVX512     : AVX-512(サーバー向けSkylake以降)でサポートされた命令を使うか。
-// USE_AVX2       : AVX2(Haswell以降)でサポートされた命令を使うか。pextなど。
-// USE_SSE42      : SSE4.2でサポートされた命令を使うか。popcnt命令など。
+// USE_AVX2       : AVX2(Haswell以降)でサポートされた命令を使うか。
+// USE_SSE42      : SSE4.2でサポートされた命令を使うか。
 // USE_SSE41      : SSE4.1でサポートされた命令を使うか。_mm_testz_si128など。
 // USE_SSE2       : SSE2  でサポートされた命令を使うか。
 // NO_SSE         : SSEは使用しない。
 // (Windowsの64bit環境だと自動的にSSE2は使えるはず)
+// POPCNTはSSE4.2とは別のCPU機能なので、コンパイラーのターゲット設定でも確認すること。
 // noSSE ⊂ SSE2 ⊂ SSE4.1 ⊂ SSE4.2 ⊂ AVX2 ⊂  AVX-512
 
 // Visual Studioのプロジェクト設定で「構成のプロパティ」→「C / C++」→「コード生成」→「拡張命令セットを有効にする」
@@ -73,11 +74,11 @@
 
 //#define USE_AVX512VNNI
 //#define USE_AVX512
-//#define USE_AVX2
+//#define USE_AVX2 1
 //#define USE_SSE42
 //#define USE_SSE41
 //#define USE_SSSE3
-//#define USE_SSE2
+//#define USE_SSE2 1
 //#define NO_SSE
 
 // BMI2命令を使う/使わない
@@ -109,9 +110,8 @@
 // ---------------------
 
 
-// 評価関数を使うオプション。
-// これを定義するなら、Eval::init() , Eval::compute_eval() , Eval::print_eval_stat()などを
-// 評価関数側で定義しないといけない。これらの評価関数を用いないなら、これは定義しないこと。
+// 評価関数を使う構成で定義する。
+// 必要なインターフェースは評価関数の種類によって異なる。宣言はevaluate.hを参照。
 //#define USE_EVAL
 
 
@@ -130,17 +130,18 @@
 // #define EVAL_KPP       // ！  Bonanza型 3駒関係、手番なし
 // #define EVAL_KPPT      // ○  Bonanza型 3駒関係、手番つき(Apery WCSC26相当)
 // #define EVAL_KPP_KKPT  // ○  KK手番あり + KKP手番あり + KPP手番なし(Ponanza WCSC26相当？)
+// #define EVAL_NNUE      // ○  従来NNUE
+// #define EVAL_SFNN      // ○  SFNN
 // #define EVAL_KPP_PPT   // ×  PP手番あり + KKP手番あり + KPP手番なし(実装、途中まで)※1
-// #define EVAL_KPPP_KKPT // △  KKP手番あり + KPP手番なし + KPPP(4駒関係)手番なし。→　※2,※3
-// #define EVAL_KPPPT     // △  KPPP(4駒関係)手番あり。→　実装したけどいまひとつだったので差分計算実装せず。※2,※3
+// #define EVAL_KPPP_KKPT // ！  KKP手番あり + KPP手番なし + KPPP(4駒関係)手番なし。→　※2,※3
+// #define EVAL_KPPPT     // ！  KPPP(4駒関係)手番あり。→　※2,※3
 // #define EVAL_PPET      // ×  技巧型 2駒+利き+手番(実装予定なし)
-// #define EVAL_KKPPT     // ○  KKPP型 4駒関係 手番あり。(55将棋、56将棋でも使えそう)※3
-// #define EVAL_KKPP_KKPT // ○  KKPP型 4駒関係 手番はKK,KKPTにのみあり。※3
+// #define EVAL_KKPPT     // ！  KKPP型 4駒関係 手番あり。※3
+// #define EVAL_KKPP_KKPT // ！  KKPP型 4駒関係 手番はKK,KKPTにのみあり。※3
 
 // ※1 : KPP_PPTは、差分計算が面倒で割に合わないことが判明したのでこれを使うぐらいならKPP_KKPTで十分だという結論。
-// ※2 : 実装したけどいまひとつだったので差分計算実装せず。そのため遅すぎて、実質使い物にならない。ソースコードの参考用。
-// ※3 : このシンボルの値として対象とする王の升の数を指定する。例えばEVAL_KPPPTを27とdefineすると玉が自陣(3*9升 = 27)に
-//       いるときのみがKPPPTの評価対象となる。(そこ以外に玉があるときは普通のKPPT)
+// ※2 : 旧実装では差分計算がなく遅かった。現在はサポートしていない。
+// ※3 : 旧実装では、シンボルの値に対象とする玉の升数を指定していた。現在はサポートしていない。
 // ※4 : MATERIAL_LEVELというシンボルで評価関数のタイプを選択できる。
 //       #define MATERIAL_LEVEL 1 なら、駒得のみの評価関数
 //       #define MATERIAL_LEVEL 2 なら…
@@ -154,15 +155,9 @@
 // 駒価値テーブル・SEE・MovePickerは、この指定によらず利用できる。
 // #define USE_MATERIAL_VALUE
 
-// do_move()のときに移動した駒の管理をして差分計算
-// 1. 駒番号を管理しているpiece_listについて
-//   これはPosition::eval_list()で取得可能。
-// 2. 移動した駒の管理について
-//   これは、Position::state()->dirtyPiece。
-//   最大で2個。
-// 3. 駒番号が何の駒であるかが決まっている。(PieceNumber型)
-//#define USE_EVAL_LIST
-
+// 従来の評価関数ファイルと互換のBonaPiece入力番号を使う構成。
+// 着手差分はWorkerのDirtyPieceに記録し、入力番号の生成は評価側で行う。
+//#define USE_BONA_PIECE
 
 // 評価関数で金と小駒の成りを区別する
 // 駒の特徴量はBonaPiece。これはBonanzaに倣っている。
@@ -177,22 +172,14 @@
 //  置換表絡みの設定
 // ---------------------
 
-// 通例hash keyは64bitだが、これを128にするとPosition::state()->long_key()から128bit hash keyが
-// 得られるようになる。研究時に局面が厳密に合致しているかどうかを判定したいときなどに用いる。
-// 実験用の機能なので、128bit,256bitのhash keyのサポートはAVX2のみ。
-// Positionのキーを128bit,256bitにした場合も、TTには下位64bitを渡す。
+// HASH_KEY_BITSで、Position::key()などが返すHASH_KEYの幅を64/128/256bitから選ぶ。
+// 定跡生成など、局面が厳密に合致しているかを調べる用途で拡張キーを使う。
+// TTのキー型Keyはこの設定によらず64bit固定で、拡張キーからは下位64bitを渡す。
 // 注意 : ふかうら王で、スーパーテラショック定跡の生成を行う時は、HASH_KEY_BITSを128に設定すること。
 //#define HASH_KEY_BITS 64
 
-// 置換表に関する設定
-// TTClusterのなかのTTEntryの数。2,3,4,6,8,16,32などが選べる。
-// Stockfishは3。
-// これを2にすると、置換表効率は悪くなるが、hashの格納bit数が増えるので
-// hash衝突が起きる確率自体は下がるため、hash衝突由来のバグが出にくくなる。
-// cf. https://yaneuraou.yaneu.com/2022/04/23/yaneuraou-v710-128-bit-edition-released/
-// これを4にすると、1つのTTEntryが64byteになる。いまどきのPCならCPUのcache line sizeが64byteであるため、
-// 速度低下はほぼないはず。
-//#define TT_CLUSTER_SIZE 3
+// TTのClusterはtt.cppで定義された固定レイアウトで、3個のTTEntryとキーを32バイトに収める。
+// TT_CLUSTER_SIZEによるエントリー数の切り替えはサポートしていない。
 
 // ---------------------
 //  詰将棋ルーチン関係の設定
@@ -222,6 +209,10 @@
 
 
 // 定跡を作るコマンド("makebook")を有効にする。
+// 探索時に評価した局面をPSVへサンプリングする教師局面収集用ビルド。
+// ビルド時に -DENABLE_SEARCH_TREE_SAMPLING を指定してもよい。
+// #define ENABLE_SEARCH_TREE_SAMPLING
+
 // #define ENABLE_MAKEBOOK_CMD
 
 
@@ -229,8 +220,27 @@
 //  高速化に関する設定
 // ---------------------
 
-// トーナメント(大会)用のビルド。最新CPU(いまはAVX2)用。TEST_CMD使用不可。ASSERTなし。
+// トーナメント(大会)用のビルド。テストコマンドとASSERTを無効化する。対象CPUは別途ビルド設定で選ぶ。
 // #define FOR_TOURNAMENT
+
+// 千日手の探索方針。両設定はビルド時に個別に上書きできる。
+// 1ならルート以前との一致も2回目で採用し、0なら4回目で採用する。
+#ifndef ENABLE_QUICK_DRAW
+    #if defined(FOR_TOURNAMENT)
+        #define ENABLE_QUICK_DRAW 1
+    #else
+        #define ENABLE_QUICK_DRAW 0
+    #endif
+#endif
+
+// 千日手の照合で遡る最大手数。
+#ifndef MAX_REPETITION_PLY
+    #if defined(FOR_TOURNAMENT)
+        #define MAX_REPETITION_PLY 20
+    #else
+        #define MAX_REPETITION_PLY 32
+    #endif
+#endif
 
 // ---------------------
 // ふかうら王(dlshogi互換エンジン)に関する設定。
@@ -247,18 +257,6 @@
 // ふかうら王でCore MLを使う時はこちら。
 // ※　Mac専用。
 //#define COREML
-
-// ---------------------
-// 探索パラメーターの自動調整用
-// ---------------------
-
-
-// 探索パラメーターのチューニングを行うモード
-// ※　使い方は、やねうら王Wiki の 「探索パラメーターのチューニングについて」をご覧ください。
-//
-// 実行時に"param/yaneuraou-param.h" からパラメーターファイルを読み込むので
-// "source/engine/yaneuraou-engine/yaneuraou-param.h"をそこに配置すること。
-//#define TUNING_SEARCH_PARAMETERS
 
 // ---------------------
 // デバッグに関する設定
@@ -299,31 +297,10 @@
 // #define LONG_EFFECT_LIBRARY
 
 
-// position.hのStateInfoに直前の指し手、移動させた駒などの情報を保存しておくのか
-// これが保存されていると詰将棋ルーチンなどを自作する場合においてそこまでの手順を表示するのが簡単になる。
-// (Position::moves_from_start_pretty()などにより、わかりやすい手順が得られる。
-// ただし通常探索においてはやや遅くなるので思考エンジンとしてリリースするときには無効にしておくこと。
-// #define KEEP_LAST_MOVE
-
-
-// USIプロトコルでgameoverコマンドが送られてきたときに gameover_handler()を呼び出す。
-// #define USE_GAMEOVER_HANDLER
-
-
 // PVの出力時の千日手に関する出力をすべて"rep_draw"に変更するオプション。
 // GUI側が、何らかの都合で"rep_draw"のみしか処理できないときに用いる。
 // #define PV_OUTPUT_DRAW_ONLY
 
-
-// 千日手検出を簡略化する
-// 💡同一局面の4回目の出現ではなく、2回目の出現で千日手として扱う。
-//    これを無効化するとR5～10程度弱くなるが、これをオンにすると優等局面で評価値31111が出力されたりするので、
-//    検討目的なら、これをオンにするのは好ましくないかも知れない。
-// #define ENABLE_QUICK_DRAW
-
-// 差分計算型の評価関数を用いるのか？
-// ※ 次の子nodeに行くときに必ずevaluate()を呼び出さないといけないタイプの評価関数。
-// #define USE_DIFF_EVAL
 
 // PolicyBookを使うのか？
 // TODO : ⇨ PolicyBookについて、記事を書く。
@@ -337,10 +314,6 @@
 // ⚠ ビルドするときにsourceフォルダ直下に"nn.bin"を配置すること。
 // #define NNUE_EMBEDDING
 
-// SFNNの評価関数の重みをOSのNUMAノード別に複製する（既定では無効）。
-// L3単位など、同じOSノードに属する論理ノードでは共有メモリを再利用する。
-// #define ENABLE_NUMA_NETWORK_REPLICATION
-
 // このシンボルはStockfishの元のコードを示すのに用いる。
 // 定義してもビルドエラーになる。
 // #define STOCKFISH
@@ -351,8 +324,16 @@
 // ここ以降では、↑↑↑で設定した内容に基づき必要なdefineを行う。
 // ===============================================================
 
-// 通常探索時の最大探索深さ
+// 最大探索深さとPositionが保持するStateInfoの数（初期局面・過去の履歴を含む）。
+// 詰将棋では2000手の探索と詰み判定用の補助着手を収める固定長領域、
+// 通常探索では246手と512枠のリングバッファを使う。
+#if defined(YANEURAOU_MATE_ENGINE)
+constexpr int MAX_PLY_NUM = 2000;
+constexpr int POSITION_HISTORY_SIZE = 2048;
+#else
 constexpr int MAX_PLY_NUM = 246;
+constexpr int POSITION_HISTORY_SIZE = 512;
+#endif
 
 // デバッグ時の標準出力への局面表示などに日本語文字列を用いる。
 #define PRETTY_JP
@@ -365,7 +346,7 @@ constexpr int MAX_PLY_NUM = 246;
 
 // --- 通常の思考エンジンとして実行ファイルを公開するとき用の設定集
 
-#if defined(YANEURAOU_ENGINE_KPPT) || defined(YANEURAOU_ENGINE_KPP_KKPT) || defined(YANEURAOU_ENGINE_NNUE) || defined(YANEURAOU_ENGINE_MATERIAL) || defined(YANEURAOU_ENGINE_SFNN)
+#if defined(YANEURAOU_ENGINE_MATERIAL) || defined(YANEURAOU_ENGINE_KPPT) || defined(YANEURAOU_ENGINE_KPP_KKPT) || defined(YANEURAOU_ENGINE_NNUE) || defined(YANEURAOU_ENGINE_SFNN)
 
 	#define YANEURAOU_ENGINE
 	#if !defined(YANEURAOU_ENGINE_SFNN)
@@ -373,26 +354,27 @@ constexpr int MAX_PLY_NUM = 246;
 	#endif
 	#define USE_PARTIAL_KEY
 	#define USE_MATERIAL_VALUE
-	#define USE_EVAL_LIST
+	#define USE_BONA_PIECE
 	#define USE_MATE_1PLY
 	#define USE_MATE_SOLVER
-	#define USE_MATE_DFPN
 	#define USE_TIME_MANAGEMENT
 	#define USE_EVAL
+
+	// 通常探索の根でだけ使うGPSdfpn。盤面のGPS専用利き更新は有効にしない。
+#if (defined(YANEURAOU_ENGINE_SFNN) || defined(YANEURAOU_ENGINE_NNUE)) && !defined(__EMSCRIPTEN__) && !defined(__ANDROID__) && !defined(YANEURAOU_ENGINE_DEEP)
+	#define USE_ROOT_DFPN
+	#ifndef USE_MATE_DFPN
+		#define USE_MATE_DFPN
+	#endif
+#endif
 
 	// 定跡関連コマンド
 	#define ENABLE_MAKEBOOK_CMD
 
-	#if defined(YANEURAOU_ENGINE_KPPT) || defined(YANEURAOU_ENGINE_KPP_KKPT) || defined(YANEURAOU_ENGINE_NNUE) || defined(YANEURAOU_ENGINE_SFNN)
-		#define USE_DIFF_EVAL
-	#endif
-
 	#if (defined(YANEURAOU_ENGINE_NNUE) || defined(YANEURAOU_ENGINE_SFNN)) && !defined(NNUE_EMBEDDING)
-		// 📝 Stockfishでは、NNUE_EMBEDDING_OFFを定義した時にのみ、
-		//    評価関数パラメーターをファイルから読みこむ機能が有効になる。
-		//    (定義しないとincbinを用いて埋め込まれているものを読み込む)
-		//     やねうら王もこれに倣ったので、埋め込まないならばNNUE_EMBEDDING_OFFを
-		//    定義する必要がある。
+		// NNUE_EMBEDDING_OFFは評価関数データの実行ファイルへの埋め込みを無効にする。
+		// 外部ファイルからの読み込みを有効化するための指定ではない。
+		// Stockfishもやねうら王も、埋め込みの有無にかかわらず外部ファイルを読み込める。
 		#define NNUE_EMBEDDING_OFF
 	#endif
 
@@ -401,9 +383,6 @@ constexpr int MAX_PLY_NUM = 246;
 	//#define USE_DEBUG_ASSERT
 
 	#define ENABLE_TEST_CMD
-
-	// 定跡生成絡み
-	#define ENABLE_MAKEBOOK_CMD
 
 	//#define LONG_EFFECT_LIBRARY
 
@@ -473,28 +452,10 @@ constexpr int MAX_PLY_NUM = 246;
 	 //#define ASSERT_LV 3
 #endif
 
-// --- tanuki-詰将棋エンジンとして実行ファイルを公開するとき用の設定集
-
-#if defined(TANUKI_MATE_ENGINE)
-	// 🤔 CLASSIC EVALは用いないが、KEEP_LAST_MOVEのようなStateInfo上の
-	//     追加メンバー変数を用いるには、USE_CLASSIC_EVALを定義する必要がある。
-	#define USE_CLASSIC_EVAL
-	#define KEEP_LAST_MOVE
-	#undef  MAX_PLY_NUM
-	#define MAX_PLY_NUM 2000
-	#define USE_MATE_1PLY
-	//#define LONG_EFFECT_LIBRARY
-	#define ENABLE_TEST_CMD
-#endif
-
 // --- やねうら王詰将棋エンジンとして実行ファイルを公開するとき用の設定集
 
 #if defined(YANEURAOU_MATE_ENGINE)
-	// 🤔 CLASSIC EVALは用いないが、KEEP_LAST_MOVEのようなStateInfo上の
-	//     追加メンバー変数を用いるには、USE_CLASSIC_EVALを定義する必要がある。
 	#define USE_CLASSIC_EVAL
-	#undef MAX_PLY_NUM
-	#define MAX_PLY_NUM 2000
 	#define USE_MATE_1PLY
 	//#define LONG_EFFECT_LIBRARY
 	#define USE_MATE_SOLVER
@@ -518,10 +479,6 @@ constexpr int MAX_PLY_NUM = 246;
 #if defined(FOR_TOURNAMENT)
 	#undef ASSERT_LV
 	#undef ENABLE_TEST_CMD
-	#undef KEEP_LAST_MOVE
-
-	// 千日手検出を簡略化する
-	#define ENABLE_QUICK_DRAW
 #endif
 
 // --------------------
@@ -532,7 +489,7 @@ constexpr int MAX_PLY_NUM = 246;
 
 // DEBUGビルドでないとassertが無効化されてしまうので無効化されないASSERT
 // 故意にメモリアクセス違反を起こすコード。
-// USE_DEBUG_ASSERTが有効なときには、ASSERTの内容を出力したあと、3秒待ってから
+// USE_DEBUG_ASSERTが有効なときには、ASSERTの内容を出力したあと、3ミリ秒待ってから
 // アクセス違反になるようなコードを実行する。
 #if !defined (USE_DEBUG_ASSERT)
 #define ASSERT(X) { if (!(X)) *(int*)1 = 0; }
@@ -559,18 +516,6 @@ constexpr int MAX_PLY_NUM = 246;
 // memoryがalignされているかのassert
 #define ASSERT_ALIGNED(ptr, alignment) assert(reinterpret_cast<uintptr_t>(ptr) % alignment == 0)
 
-// --- alignment tools
-
-// 構造体などのアライメントを揃えるための宣言子
-
-#if defined(_MSC_VER)
-#define ALIGNED(X) __declspec(align(X))
-#elif defined(__GNUC__)
-#define ALIGNED(X) __attribute__ ((aligned(X)))
-#else
-#define ALIGNED(X)
-#endif
-
 // --- output for Japanese notation
 
 // PRETTY_JPが定義されているかどうかによって三項演算子などを使いたいので。
@@ -592,14 +537,6 @@ constexpr bool pretty_jp = false;
 // HASH_KEY および HASH_KEY_BITSの定義。
 #if !defined(HASH_KEY_BITS)
 #define HASH_KEY_BITS 64
-#endif
-
-// --- lastMove
-
-// KIF形式に変換するときにPositionクラスにその局面へ至る直前の指し手が保存されていないと
-// "同"金のように出力できなくて困る。
-#if defined (USE_KIF_CONVERT_TOOLS)
-	#define KEEP_LAST_MOVE
 #endif
 
 // ----------------------------
@@ -659,7 +596,9 @@ constexpr bool pretty_jp = false;
 #endif
 
 #if defined (USE_AVX512)
-#define USE_AVX2
+#ifndef USE_AVX2
+#define USE_AVX2 1
+#endif
 #endif
 
 #if defined (USE_AVX2)
@@ -675,7 +614,9 @@ constexpr bool pretty_jp = false;
 #endif
 
 #if defined (USE_SSSE3)
-#define USE_SSE2
+#ifndef USE_SSE2
+#define USE_SSE2 1
+#endif
 #endif
 
 // ----------------------------
@@ -728,16 +669,15 @@ constexpr bool pretty_jp = false;
 #endif
 
 
-// -- 評価関数の種類により、盤面の利きの更新ときの処理が異なる。(このタイミングで評価関数の差分計算をしたいので)
-
-// 盤面上の利きを更新するときに呼び出したい関数。(評価関数の差分更新などのために差し替え可能にしておく。)
+// 盤面上の利きの数を更新するマクロ。いずれもboard_effectを加減算する。
+// 着手時と巻き戻し時は別名を使うが、現在の処理は同じ。
 
 // color = 手番 , sq = 升 , e = 利きの加算量
 #define ADD_BOARD_EFFECT(color_,sq_,e1_) { board_effect[color_].e[sq_] += (uint8_t)e1_; }
 // e1 = color側の利きの加算量 , e2 = ~color側の利きの加算量
 #define ADD_BOARD_EFFECT_BOTH(color_,sq_,e1_,e2_) { board_effect[color_].e[sq_] += (uint8_t)e1_; board_effect[~color_].e[sq_] += (uint8_t)e2_; }
 
-// ↑の関数のundo_move()時用。こちらは、評価関数の差分更新を行わない。(評価関数の値を巻き戻すのは簡単であるため)
+// undo_move()での巻き戻し時用。
 #define ADD_BOARD_EFFECT_REWIND(color_,sq_,e1_) { board_effect[color_].e[sq_] += (uint8_t)e1_; }
 #define ADD_BOARD_EFFECT_BOTH_REWIND(color_,sq_,e1_,e2_) { board_effect[color_].e[sq_] += (uint8_t)e1_; board_effect[~color_].e[sq_] += (uint8_t)e2_; }
 

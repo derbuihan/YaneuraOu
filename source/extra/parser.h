@@ -21,9 +21,9 @@ namespace Parser
 	struct LineScanner
 	{
 		// 解析したい文字列を渡す(スペースをセパレータとする)
-		LineScanner(std::string line_) : line(line_), pos(0) {}
+		LineScanner(std::string line_) : line(std::move(line_)), pos(0) {}
 
-		// 次のtokenを先読みして返す。get_token()するまで解析位置は進まない。
+		// 次のtokenを先読みして保持する。get_text()はそのtokenを取り出す。
 		std::string peek_text();
 
 		// 次のtokenを返す。
@@ -35,7 +35,7 @@ namespace Parser
 
 		// 次の文字列を数値化して返す。
 		// 空の文字列である場合は引数の値がそのまま返る。
-		// "ABC"のような文字列で数値化できない場合は0が返る。(あまり良くない仕様だがatoll()を使うので仕方ない)
+		// "ABC"のような数値化できない文字列は0になる（std::atoll()、std::atof()の仕様）。
 		i64 get_number(i64 defaultValue);
 		double get_double(double defaultValue);
 

@@ -23,8 +23,6 @@
 #include <type_traits>
 #include <vector>
 
-
-
 #if !defined(NO_PREFETCH) && (defined(_MSC_VER) || defined(__INTEL_COMPILER))
     #include <immintrin.h>
 #endif
@@ -59,27 +57,16 @@ __extension__ using i128 = signed __int128;
 // エンジンのバージョン情報を返す。
 std::string engine_version_info();
 
-// "USI"コマンドに応答するために表示する。
-//
-//  to_usi : これがtrueのときは、"usi"コマンドに対する応答として呼び出されたという意味。
-//           これがfalseのときは、起動直後の出力用。
-//        	 ⚠ やねうら王ではMultiEngineを採用しており、
-//			 起動直後ではエンジン名が確定しないから出力できない。
-// 
-// 🤔 やねうら王では、以下のように変更する。
-// engine_name    : エンジン名
-// engine_author  : エンジンの作者名
-// engine_version : エンジンのバージョン
-// eval_name      : 評価関数名
 #if STOCKFISH
+// to_uciがtrueならUCI応答用、falseなら起動時出力用の文字列を返す。
 std::string engine_info(bool to_uci = false);
 #else
+// USI応答用のエンジン名・作者・バージョン・評価関数名を含む文字列を返す。
+// やねうら王ではMultiEngineを採用しているため、起動直後にはエンジン名が確定しない。
 std::string engine_info(const std::string& engine_name,
-						const std::string& engine_author,
+                        const std::string& engine_author,
                         const std::string& engine_version,
                         const std::string& eval_name);
-
-
 #endif
 
 // 使用したコンパイラについての文字列を返す。
@@ -89,8 +76,8 @@ std::string compiler_info();
 //    prefetch命令
 // --------------------
 
-// prefetch()は、与えられたアドレスの内容をL1/L2 cacheに事前に読み込む。
-// これはnon-blocking関数で、CPUがメモリに読み込むのを待たない。
+// prefetch()は、与えられたアドレスのデータをキャッシュへ先読みするようCPUに指示する。
+// ヒントなので実際の読み込みは保証されず、完了も待たない。
 
 // Prefetch hint enums for explicit call-site control.
 // 呼び出し側から読み書きと局所性のヒントを指定する。
@@ -167,14 +154,14 @@ void prefetch(const void* addr) {
 //  logger
 // --------------------
 
-// cin/coutへの入出力をファイルにリダイレクトを開始/終了する。
+// cin/coutの通常の入出力を維持しながら、ファイルへのログ記録を開始・終了する。
 void start_logger(const std::filesystem::path& fname);
 
 // "123"みたいな文字列を123のように数値型(usize)に変換する。
 std::optional<usize> str_to_size_t(const std::string& s);
 
 // ワイド文字列をUTF-8へ変換する。WindowsのUnicode起動引数で使用する。
-std::string utf8_from_wstring(std::wstring_view s);
+std::string           utf8_from_wstring(std::wstring_view s);
 
 // UTF-8のパスをOSのネイティブ形式へ変換する。
 // WindowsではUTF-8として不正な場合にANSIコードページで再試行する。
@@ -184,9 +171,8 @@ std::filesystem::path path_from_utf8(const std::string& path);
 // Returns std::nullopt if the file does not exist.
 
 // ファイルをバイトとして読み込みます。
-// ファイルが存在しない場合は std::nullopt を返します。
-
-// 💡 filenameは、起動フォルダ相対で指定する。
+// ファイルを開けない場合は std::nullopt を返す。
+// 相対パスはカレントディレクトリを基準に解決される。絶対パスも指定できる。
 
 std::optional<std::string> read_file_to_string(const std::string& path);
 
@@ -194,16 +180,18 @@ std::optional<std::string> read_file_to_string(const std::string& path);
 //  統計情報
 // --------------------
 
-// bがtrueであった回数 / dbg_hit_on()が呼び出された回数を調べる。
-// slotを指定すると、複数の統計を独立して記録できる。戻り値は観測した値。
+// slotごとに独立して統計を記録する。
+// dbg_hit_on()はcondがtrueだった回数と呼び出し回数を記録し、condを返す。
+// 平均・標準偏差・最大最小の記録関数は、観測したvalueをそのまま返す。
+// dbg_correl_of()は2つの値を記録するが、戻り値はない。
 bool dbg_hit_on(bool cond, int slot = 0);
 i64  dbg_mean_of(i64 value, int slot = 0);
 i64  dbg_stdev_of(i64 value, int slot = 0);
 i64  dbg_extremes_of(i64 value, int slot = 0);
 void dbg_correl_of(i64 value1, i64 value2, int slot = 0);
 
-// 探索部から1秒おきにdbg_print()が呼び出されるものとする。
-// このとき、記録した統計情報をcerrに出力する。
+// 記録した統計情報をcerrに出力する。
+// やねうら王探索中は約1秒ごと、benchでは終了時にも呼び出される。
 void dbg_print();
 void dbg_clear();
 
@@ -218,9 +206,10 @@ static_assert(sizeof(TimePoint) == sizeof(i64), "TimePoint should be 64 bits");
 
 // ms単位で現在時刻を返す
 inline TimePoint now() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    //(std::chrono::steady_clock::now().time_since_epoch()).count() * 10;
-    // 💡 10倍早く時間が経過するようにして、持ち時間制御のテストなどを行う時は↑このように10をかけ算する。
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+    // 💡 持ち時間制御のテストなどで時間を10倍速く進める場合は、count()の結果に10を掛ける。
 }
 
 
@@ -256,7 +245,7 @@ void remove_whitespace(std::string& s);
 bool is_whitespace(std::string_view s);
 
 // --------------------
-//  sync_out/sync_endl
+//  sync_cout/sync_endl
 // --------------------
 
 // Used to serialize access to std::cout
@@ -264,7 +253,7 @@ bool is_whitespace(std::string_view s);
 
 // スレッド排他しながらcoutに出力するために使う。
 // 例)
-// sync_out << "bestmove " << m << sync_endl;
+// sync_cout << "bestmove " << m << sync_endl;
 // のように用いる。
 
 enum SyncCout {
@@ -286,6 +275,19 @@ static inline const u16  Le             = 1;
 static inline const bool IsLittleEndian = *reinterpret_cast<const char*>(&Le) == 1;
 
 
+#if STOCKFISH
+// 📝 やねうら王では使っていない。
+
+// std::swap is not constexpr until C++20
+// std::swapがconstexprになるのはC++20以降。
+template<typename T>
+constexpr void swap_constexpr(T& a, T& b) {
+    T tmp = a;
+    a     = b;
+    b     = tmp;
+}
+#endif
+
 // --------------------
 //      ValueList
 // --------------------
@@ -294,14 +296,14 @@ static inline const bool IsLittleEndian = *reinterpret_cast<const char*>(&Le) ==
 template<typename T, usize MaxSize>
 class ValueList {
 
-public:
-	// 配列のsizeを返す。
+   public:
+    // 配列のsizeを返す。
     usize size() const { return size_; }
-
-	// 配列のsizeをintで返す。
-    int         ssize() const { return int(size_); }
-
-	void        push_back(const T& value) {
+    // 配列のsizeをintで返す。
+    int   ssize() const { return int(size_); }
+    bool  empty() const { return size_ == 0; }
+    void  clear() { size_ = 0; }
+    void  push_back(const T& value) {
         assert(size_ < MaxSize);
         values_[size_++] = value;
     }
@@ -310,26 +312,30 @@ public:
     void push_back_if_lt(const T& value, const T& max) {
         assert(size_ < MaxSize);
         values_[size_] = value;
-        size_ += (value < max);
+        size_ += value < max;
     }
-	const T* begin() const { return values_; }
-	const T* end() const { return values_ + size_; }
+    const T* begin() const { return values_; }
+    const T* end() const { return values_ + size_; }
+    const T& operator[](int index) const { return values_[index]; }
+    // ⇨ ここの引数、どうせ大きな配列は確保しないのでsize_tではなくintで良い。
 
-	const T& operator[](int index) const { return values_[index]; }
-	// ⇨ ここの引数、どうせ大きな配列は確保しないのでsize_tではなくintで良い。
-
-	// count個の要素を増やす。
-	// 要素は未初期化のまま増やした要素の先頭のポインタを返す。
+    // count個の要素を増やす。
+    // 要素は未初期化のまま増やした要素の先頭のポインタを返す。
     T* make_space(usize count) {
         T* result = &values_[size_];
         size_ += count;
         assert(size_ <= MaxSize);
         return result;
     }
+    void append(const T* first, const T* last) {
+        ASSERT_LV3(usize(last - first) <= MaxSize - size_);
+        std::copy(first, last, values_ + size_);
+        size_ += last - first;
+    }
 
-private:
-	T           values_[MaxSize];
-	usize size_ = 0;
+   private:
+    T     values_[MaxSize];
+    usize size_ = 0;
 };
 
 // --------------------
@@ -341,19 +347,19 @@ class MultiArray;
 
 namespace Detail {
 
-	template<typename T, usize Size, usize... Sizes>
-	struct MultiArrayHelper {
-		using ChildType = MultiArray<T, Sizes...>;
-	};
+template<typename T, usize Size, usize... Sizes>
+struct MultiArrayHelper {
+    using ChildType = MultiArray<T, Sizes...>;
+};
 
-	template<typename T, usize Size>
-	struct MultiArrayHelper<T, Size> {
-		using ChildType = T;
-	};
+template<typename T, usize Size>
+struct MultiArrayHelper<T, Size> {
+    using ChildType = T;
+};
 
-	template<typename To, typename From>
-	constexpr bool is_strictly_assignable_v =
-		std::is_assignable_v<To&, From> && (std::is_same_v<To, From> || !std::is_convertible_v<From, To>);
+template<typename To, typename From>
+constexpr bool is_strictly_assignable_v =
+  std::is_assignable_v<To&, From> && (std::is_same_v<To, From> || !std::is_convertible_v<From, To>);
 
 }
 
@@ -365,67 +371,73 @@ namespace Detail {
 
 template<typename T, usize Size, usize... Sizes>
 class MultiArray {
-	using ChildType = typename Detail::MultiArrayHelper<T, Size, Sizes...>::ChildType;
-	using ArrayType = std::array<ChildType, Size>;
-	ArrayType data_;
+    using ChildType = typename Detail::MultiArrayHelper<T, Size, Sizes...>::ChildType;
+    using ArrayType = std::array<ChildType, Size>;
+    ArrayType data_;
 
-public:
-	using value_type = typename ArrayType::value_type;
-	using size_type = typename ArrayType::size_type;
-	using difference_type = typename ArrayType::difference_type;
-	using reference = typename ArrayType::reference;
-	using const_reference = typename ArrayType::const_reference;
-	using pointer = typename ArrayType::pointer;
-	using const_pointer = typename ArrayType::const_pointer;
-	using iterator = typename ArrayType::iterator;
-	using const_iterator = typename ArrayType::const_iterator;
-	using reverse_iterator = typename ArrayType::reverse_iterator;
-	using const_reverse_iterator = typename ArrayType::const_reverse_iterator;
+   public:
+    using value_type             = typename ArrayType::value_type;
+    using size_type              = typename ArrayType::size_type;
+    using difference_type        = typename ArrayType::difference_type;
+    using reference              = typename ArrayType::reference;
+    using const_reference        = typename ArrayType::const_reference;
+    using pointer                = typename ArrayType::pointer;
+    using const_pointer          = typename ArrayType::const_pointer;
+    using iterator               = typename ArrayType::iterator;
+    using const_iterator         = typename ArrayType::const_iterator;
+    using reverse_iterator       = typename ArrayType::reverse_iterator;
+    using const_reverse_iterator = typename ArrayType::const_reverse_iterator;
 
-	constexpr auto& at(size_type index) { return data_.at(index); }
-	constexpr const auto& at(size_type index) const { return data_.at(index); }
+    constexpr auto&       at(size_type index) { return data_.at(index); }
+    constexpr const auto& at(size_type index) const { return data_.at(index); }
 
-	constexpr auto& operator[](size_type index) noexcept { assert(index < Size); return data_[index]; }
-	constexpr const auto& operator[](size_type index) const noexcept { assert(index < Size); return data_[index]; }
+    constexpr auto& operator[](size_type index) noexcept {
+        assert(index < Size);
+        return data_[index];
+    }
+    constexpr const auto& operator[](size_type index) const noexcept {
+        assert(index < Size);
+        return data_[index];
+    }
 
-	constexpr auto& front() noexcept { return data_.front(); }
-	constexpr const auto& front() const noexcept { return data_.front(); }
-	constexpr auto& back() noexcept { return data_.back(); }
-	constexpr const auto& back() const noexcept { return data_.back(); }
+    constexpr auto&       front() noexcept { return data_.front(); }
+    constexpr const auto& front() const noexcept { return data_.front(); }
+    constexpr auto&       back() noexcept { return data_.back(); }
+    constexpr const auto& back() const noexcept { return data_.back(); }
 
-	auto* data() { return data_.data(); }
-	const auto* data() const { return data_.data(); }
+    auto*       data() { return data_.data(); }
+    const auto* data() const { return data_.data(); }
 
-	constexpr auto begin() noexcept { return data_.begin(); }
-	constexpr auto end() noexcept { return data_.end(); }
-	constexpr auto begin() const noexcept { return data_.begin(); }
-	constexpr auto end() const noexcept { return data_.end(); }
-	constexpr auto cbegin() const noexcept { return data_.cbegin(); }
-	constexpr auto cend() const noexcept { return data_.cend(); }
+    constexpr auto begin() noexcept { return data_.begin(); }
+    constexpr auto end() noexcept { return data_.end(); }
+    constexpr auto begin() const noexcept { return data_.begin(); }
+    constexpr auto end() const noexcept { return data_.end(); }
+    constexpr auto cbegin() const noexcept { return data_.cbegin(); }
+    constexpr auto cend() const noexcept { return data_.cend(); }
 
-	constexpr auto rbegin() noexcept { return data_.rbegin(); }
-	constexpr auto rend() noexcept { return data_.rend(); }
-	constexpr auto rbegin() const noexcept { return data_.rbegin(); }
-	constexpr auto rend() const noexcept { return data_.rend(); }
-	constexpr auto crbegin() const noexcept { return data_.crbegin(); }
-	constexpr auto crend() const noexcept { return data_.crend(); }
+    constexpr auto rbegin() noexcept { return data_.rbegin(); }
+    constexpr auto rend() noexcept { return data_.rend(); }
+    constexpr auto rbegin() const noexcept { return data_.rbegin(); }
+    constexpr auto rend() const noexcept { return data_.rend(); }
+    constexpr auto crbegin() const noexcept { return data_.crbegin(); }
+    constexpr auto crend() const noexcept { return data_.crend(); }
 
-	constexpr bool      empty() const noexcept { return data_.empty(); }
-	constexpr size_type size() const noexcept { return data_.size(); }
-	constexpr size_type max_size() const noexcept { return data_.max_size(); }
+    constexpr bool      empty() const noexcept { return data_.empty(); }
+    constexpr size_type size() const noexcept { return data_.size(); }
+    constexpr size_type max_size() const noexcept { return data_.max_size(); }
 
-	template<typename U>
-	void fill(const U& v) {
-		static_assert(Detail::is_strictly_assignable_v<T, U>,
-			"Cannot assign fill value to entry type");
-		for (auto& ele : data_)
-			if constexpr (sizeof...(Sizes) == 0)
-				ele = v;
-			else
-				ele.fill(v);
-	}
+    template<typename U>
+    void fill(const U& v) {
+        static_assert(Detail::is_strictly_assignable_v<T, U>,
+                      "Cannot assign fill value to entry type");
+        for (auto& ele : data_)
+            if constexpr (sizeof...(Sizes) == 0)
+                ele = v;
+            else
+                ele.fill(v);
+    }
 
-	constexpr void swap(MultiArray<T, Size, Sizes...>& other) noexcept { data_.swap(other.data_); }
+    constexpr void swap(MultiArray<T, Size, Sizes...>& other) noexcept { data_.swap(other.data_); }
 };
 
 // Wrapper around std::atomic<T> which uses relaxed accesses or plain
@@ -547,20 +559,21 @@ class RelaxedAtomic {
 // 擬似乱数生成器
 // Stockfishで用いられているもの + 現在時刻によるseedの初期化機能。
 // UniformRandomNumberGenerator互換にして、std::shuffle()等でも使えるようにするべきか？
-class PRNG
-{
+class PRNG {
 
-	u64 s;
-	u64 rand64() {
-		s ^= s >> 12, s ^= s << 25, s ^= s >> 27;
-		return s * 2685821657736338717LL;
-	}
+    u64 s;
+
+    u64 rand64() {
+
+        s ^= s >> 12, s ^= s << 25, s ^= s >> 27;
+        return s * 2685821657736338717LL;
+    }
 
    public:
-	PRNG(u64 seed) :
-		s(seed) {
-		ASSERT_LV1(seed);
-	}
+    PRNG(u64 seed) :
+        s(seed) {
+        ASSERT_LV1(seed);
+    }
 
 	// 乱数を一つ取り出す。
     template<typename T>
@@ -568,16 +581,7 @@ class PRNG
         return T(rand64());
     }
 
-#if STOCKFISH
-    // Special generator used to fast init magic numbers.
-    // Output values only have 1/8th of their bits set on average.
-    // magic定数を高速に初期化するための専用の乱数生成器。
-    // 出力では、平均して全ビットの1/8だけが1になる。
-    template<typename T>
-    T sparse_rand() {
-        return T(rand64() & rand64() & rand64());
-    }
-#else
+#if !STOCKFISH
 	// 🌈 やねうら王では、定跡選択にもこの乱数を用いるので、now()をseedとすると
 	//    並列実行するときに同じ指し手を選択してしまいかねない。
 	//    そこで、もうちょっと高精度な方法でseedを初期化する。
@@ -597,8 +601,6 @@ class PRNG
 	// 0からn-1までの乱数を返す。(一様分布ではないが現実的にはこれで十分)
 	u64 rand(u64 n) { return rand<u64>() % n; }
 
-	// 内部で使用している乱数seedを返す。
-	u64 get_seed() const { return s;  }
 #endif
 
 };
@@ -610,8 +612,9 @@ class PRNG
 
 #if STOCKFISH
 inline usize mul_hi64(u64 a, usize b) {
-// Stockfishのこの部分、u64に書き換え忘れているのだと思う。
+// Stockfishはテーブルの要素数と添字に合わせてusizeを使う。
 #else
+// やねうら王は従来どおり、両方の引数と戻り値をu64とする。
 inline u64 mul_hi64(u64 a, u64 b) {
 #endif
 #if defined(__GNUC__) && defined(IS_64BIT) && !defined(__wasm__)
@@ -645,8 +648,8 @@ inline constexpr T2 interpolate(T1 x, T1 x0, T1 x1, T2 y0, T2 y1) {
 u64 hash_bytes(const char*, usize);
 
 // 任意の POD ライクなデータ構造を、バイト列そのままのハッシュとして利用し、usizeで返す。
-// 📝 `reinterpret_cast` でメモリ内容を生のまま string_view にして hash を取る。
-//     その実装はコンパイラ依存かつendian依存。
+// 📝 生のメモリをcharポインターとサイズとしてhash_bytes()へ渡す。
+//     オブジェクトの表現やendianが異なる環境では、ハッシュ値も異なり得る。
 
 template<typename T>
 inline usize get_raw_data_hash(const T& value) {
@@ -654,8 +657,7 @@ inline usize get_raw_data_hash(const T& value) {
     // charとして再解釈するため、パディングバイトがあってはならない。
     static_assert(std::has_unique_object_representations_v<T>);
 
-    return static_cast<usize>(
-      hash_bytes(reinterpret_cast<const char*>(&value), sizeof(value)));
+    return static_cast<usize>(hash_bytes(reinterpret_cast<const char*>(&value), sizeof(value)));
 }
 
 template<typename T>
@@ -681,7 +683,7 @@ inline u64 hash_string(const std::string& sv) { return hash_bytes(sv.data(), sv.
 // --------------------
 
 struct CommandLine {
-public:
+   public:
     CommandLine(int _argc, char** _argv);
 
     CommandLine(const CommandLine&)            = delete;
@@ -699,7 +701,7 @@ public:
     // WindowsではOSからUnicodeの起動引数を取得し、UTF-8へ変換して保持する。
     void set_arg(int _argc, char** _argv);
 
-    // プロセス共通の起動引数から、実行ファイルの配置ディレクトリを絶対パスで返す。
+    // 相対ファイルパスの基準。通常は実行ファイルの配置先、Wasmでは仮想FSのカレントディレクトリ。
     static std::filesystem::path get_binary_directory();
 
 	// global object
@@ -710,8 +712,8 @@ public:
     // WindowsではOSから取得した実行ファイルのパスを優先する。
     static std::filesystem::path get_binary_directory(std::filesystem::path argv0);
 
-	int    argc;
-	char** argv;
+    int    argc;
+    char** argv;
 
    private:
 #ifdef _WIN32
@@ -752,6 +754,15 @@ void move_to_front(std::vector<T>& vec, Predicate pred) {
     // plain inline for other compilers
     // その他のコンパイラーでは通常のinlineを使う。
     #define sf_always_inline inline
+#endif
+
+#if !STOCKFISH
+// 🌈 Windows x86-64のGCC/Clangで、対象関数にSystem V AMD64の呼び出し規約を指定する。
+#if defined(_WIN64) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    #define SYSV_ABI __attribute__((sysv_abi))
+#else
+    #define SYSV_ABI
+#endif
 #endif
 
 #if defined(__clang__)

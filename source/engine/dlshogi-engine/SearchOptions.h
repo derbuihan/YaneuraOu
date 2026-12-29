@@ -8,6 +8,8 @@
 
 #include <cstddef>
 
+namespace YaneuraOu { class OptionsMap; }
+
 namespace dlshogi {
 
 using namespace YaneuraOu;
@@ -56,10 +58,11 @@ struct SearchOptions {
     // エンジンオプションの"PV_Interval"の値。
     TimePoint pv_interval = 500;
 
-    // 勝率を評価値に変換する時の定数値。
-	// 勝率から評価値に変換する際の係数を設定する。
-	// 変換部の内部的には、ここで設定した値が1/1000倍されて計算時に使用される。
+    // 勝率を評価値に変換するとき、対数オッズにそのまま掛ける係数。
     float eval_coef = 285;
+
+    // Softmax_Temperature is specified in hundredths.
+    int softmax_temperature = 174;
 
     // 決着つかずで引き分けとなる手数
     // エンジンオプションの"MaxMovesToDraw"の値。
@@ -72,7 +75,7 @@ struct SearchOptions {
     // これがtrueのときだけ "bestmove XXX ponder YYY" のようにponderの指し手を返す。
     // ※　dlshogiは変数名pondering_mode。
     //bool usi_ponder = false;
-	// 🌈 ふかうら王では、Engine::usi_ponderがあるのでそちらを見に行けばいいから不要。
+	// 🌈 必要な場合はEngineのUSI_Ponderオプションを参照する。
 
     // エンジンオプションの "UCT_NodeLimit" の値。
     // これは、Nodeを作る数の制限。これはメモリ使用量に影響する。
@@ -82,7 +85,8 @@ struct SearchOptions {
 
 #if defined(ENABLE_NN_CACHE)
 	// NN推論結果cacheの最大局面数。0なら無効。
-	size_t dnn_cache_size = 100000;
+	static constexpr int default_dnn_cache_size = 1000000;
+	size_t dnn_cache_size = default_dnn_cache_size;
 #endif
 
     // エンジンオプションの"MultiPV"の値。
@@ -91,6 +95,9 @@ struct SearchOptions {
     // デバッグ用のメッセージの出力を行うかのフラグ。
     // エンジンオプションの"DebugMessage"の値。
     bool debug_message = false;
+
+    // Optional CUDA Graph path; enable only for batch-independent models.
+    bool use_cuda_graph = false;
 
     // (歩の不成、敵陣2段目の香の不成など)全合法手を生成するのか。
     bool generate_all_legal_moves = false;
@@ -102,6 +109,8 @@ struct SearchOptions {
     // 0 = 呼び出さない。
     // エンジンオプションの"LeafDfpnNodesLimit"の値。
     int leaf_dfpn_nodes_limit = 40;
+    // isready時にGPS試験版と共有表を初期化する。既定は従来版。
+    bool leaf_dfpn_use_gps = false;
 };
 
 } // namespace dlshogi
